@@ -42,7 +42,11 @@ fn table(z: &mut zip::ZipArchive<Cursor<&[u8]>>, left: &mut u64, want: &str) -> 
         let mut b = vec![];
         z.by_name(&n).map_err(|e| e.to_string())?.take(*left + 1).read_to_end(&mut b).map_err(|e| e.to_string())?;
         *left = left.checked_sub(b.len() as u64).ok_or("This backup is too large")?;
-        if let Value::Object(o) = serde_json::from_slice(&b).map_err(|e| format!("{n} in the backup is damaged: {e}"))? { all.extend(o); }
+        match serde_json::from_slice(&b).map_err(|e| format!("{n} in the backup is damaged: {e}"))? {
+            Value::Object(o) => all.extend(o),
+            Value::Array(l) => all.extend(l.into_iter().filter_map(|v| Some((v["id"].as_str()?.to_string(), v)))),
+            _ => {}
+        }
     }
     Ok(all)
 }
@@ -57,12 +61,13 @@ fn backup(raw: &[u8]) -> Result<Vec<Import>, String> {
     }
     let (infos, srcs) = (table(&mut z, left, "mangainfo")?, table(&mut z, left, "sourcemanga")?);
     let (chaps, marks) = (table(&mut z, left, "chapterv")?, table(&mut z, left, "chapterprogressmarker")?);
+    let tabs = table(&mut z, left, "librarytab")?;
 
     // source manga id -> what was read there
     let mut read: HashMap<&str, HashMap<u64, (f64, bool, i64, i64)>> = HashMap::new();
     for m in marks.values() {
         let Some(c) = m["chapter"]["id"].as_str().and_then(|id| chaps.get(id)) else { continue };
-        let (Some(num), Some(src)) = (c["chapNum"].as_f64(), c["sourceManga"]["id"].as_str()) else { continue };
+        let (Some(num), Some(src)) = (c["chapNum"].as_f64().or_else(|| c["chapNum"].as_str()?.parse().ok()), c["sourceManga"]["id"].as_str()) else { continue };
         let (page, pages) = (m["lastPage"].as_i64().unwrap_or(0).max(0), m["totalPages"].as_i64().unwrap_or(0).max(0));
         let done = m["completed"] == true;
         if !done && page == 0 { continue; }
@@ -80,7 +85,10 @@ fn backup(raw: &[u8]) -> Result<Vec<Import>, String> {
         let ids = first.into_iter().chain(l["secondarySources"].as_array().into_iter().flatten().filter_map(|s| s["id"].as_str()));
         let mut got: HashMap<u64, (f64, bool, i64, i64)> = HashMap::new();
         for (k, v) in ids.filter_map(|i| read.get(i)).flatten() { got.entry(*k).and_modify(|e| e.1 |= v.1).or_insert(*v); }
-        let tab = l["libraryTabs"].as_array().into_iter().flatten().filter_map(|t| t["name"].as_str()).collect::<Vec<_>>().join(" ").to_lowercase();
+        let tab = l["libraryTabs"].as_array().into_iter().flatten()
+            // A title names its tabs by id; the names are in a table of their own.
+            .filter_map(|t| t["name"].as_str().or_else(|| { let id = t["id"].as_str().or(t.as_str())?; tabs.get(id).map_or(Some(id), |t| t["name"].as_str()) }))
+            .collect::<Vec<_>>().join(" ").to_lowercase();
         let is = |w: &[&str]| w.iter().any(|w| tab.contains(w));
         let shelf = if is(&["complete", "finish", "done"]) { "completed" } else if is(&["plan", "watch", "want", "later", "to read"]) { "watchlist" }
             else if is(&["reading"]) || !got.is_empty() { "reading" } else { "watchlist" };
@@ -99,15 +107,17 @@ mod tests {
     fn paperback_backup() {
         let mut w = zip::ZipWriter::new(Cursor::new(vec![]));
         for (n, s) in [
-            ("__LIBRARY_MANGA_V4", r#"{"l1":{"id":"i1","primarySource":{"id":"s1"},"libraryTabs":[],"lastRead":600000000.0},"l2":{"id":"i2","primarySource":{"id":"s2"},"libraryTabs":[{"name":"Finished"}]},"l3":{"id":"i3","primarySource":{"id":"s3"}}}"#),
-            ("__MANGA_INFO_V4", r#"{"i1":{"titles":["Lily"],"rating":"5"},"i2":{"titles":["Done One"]},"i3":{"titles":["New One"]}}"#),
+            ("__LIBRARY_MANGA_V4", r#"{"l1":{"id":"i1","primarySource":{"id":"s1"},"libraryTabs":[],"lastRead":600000000.0},"l2":{"id":"i2","primarySource":{"id":"s2"},"libraryTabs":[{"name":"Finished"}]},"l3":{"id":"i3","primarySource":{"id":"s3"}},"l4":{"id":"i4","primarySource":{"id":"s4"},"libraryTabs":["T1"]}}"#),
+            ("__MANGA_INFO_V4", r#"{"i1":{"titles":["Lily"],"rating":"5"},"i2":{"titles":["Done One"]},"i3":{"titles":["New One"]},"i4":{"titles":["By Tab Id"]}}"#),
+            ("__LIBRARY_TAB_V4", r#"{"T1":{"id":"T1","name":"Completed","sortOrder":1}}"#),
             ("__SOURCE_MANGA_V4", r#"{"s1":{"mangaInfo":{"id":"i1"}},"s2":{"mangaInfo":{"id":"i2"}},"s3":{"mangaInfo":{"id":"i3"}}}"#),
-            ("__CHAPTER_V4", r#"{"c1":{"chapNum":1,"sourceManga":{"id":"s1"}},"c2":{"chapNum":2.5,"sourceManga":{"id":"s1"}},"c2b":{"chapNum":2.5,"sourceManga":{"id":"s1"}}}"#),
+            ("__CHAPTER_V4", r#"{"c1":{"chapNum":1,"sourceManga":{"id":"s1"}},"c2":{"chapNum":"2.5","sourceManga":{"id":"s1"}},"c2b":{"chapNum":2.5,"sourceManga":{"id":"s1"}}}"#),
             ("__CHAPTER_PROGRESS_MARKER_V4-1", r#"{"a":{"chapter":{"id":"c1"},"completed":true},"b":{"chapter":{"id":"c2"},"completed":false,"lastPage":4,"totalPages":9}}"#),
             ("__CHAPTER_PROGRESS_MARKER_V4-2", r#"{"c":{"chapter":{"id":"c2b"},"completed":false,"lastPage":0}}"#),
         ] { w.start_file(n, zip::write::SimpleFileOptions::default()).unwrap(); w.write_all(s.as_bytes()).unwrap(); }
         let l = read(&w.finish().unwrap().into_inner()).unwrap();
         let get = |n: &str| l.iter().find(|i| i.name == n).unwrap();
+        assert_eq!(get("By Tab Id").shelf, "completed");
         let mut r = get("Lily").read.clone();
         r.sort_by(|a, b| a.0.total_cmp(&b.0));
         assert_eq!(r, [(1.0, true, 0, 0), (2.5, false, 4, 9)]);
