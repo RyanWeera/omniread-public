@@ -164,12 +164,13 @@ fn list(q: &HashMap<String, String>) -> Reply {
 }
 
 /// An extension is a program that runs on the server, so only the owner may add one. No password set = nobody may.
-fn owner(want: &str, got: &str) -> bool {
+/// One wrong try each second, for all devices together; the others get an answer at once, so they hold no thread.
+fn owner(want: &str, got: &str) -> Result<(), Reply> {
     static ONE: Mutex<()> = Mutex::new(());
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    let ok = !want.is_empty() && want == got;
-    if !ok { thread::sleep(Duration::from_secs(1)); } // one wrong try each second, for all devices together
-    ok
+    let Ok(_one) = ONE.try_lock() else { return Err(err(429, "Wait a moment, then try again")) };
+    if !want.is_empty() && want == got { return Ok(()); }
+    thread::sleep(Duration::from_secs(1));
+    Err(err(403, "Wrong extension password. The owner sets EXTENSION_PASSWORD in the app's settings"))
 }
 
 fn api(req: &mut Request, path: &str, q: &HashMap<String, String>) -> Reply {
@@ -195,8 +196,10 @@ fn api(req: &mut Request, path: &str, q: &HashMap<String, String>) -> Reply {
         (false, ["sources"]) => (200, json!(sources::all())),
         (false, ["list"]) => list(q),
         (false, ["extensions"]) => suwayomi::extensions().map_or_else(source_err, |v| (200, v)),
-        (true, ["extensions"]) if !owner(&env::var("EXTENSION_PASSWORD").unwrap_or_default(), s("password")) => err(403, "Wrong extension password. The owner sets EXTENSION_PASSWORD in the app's settings"),
-        (true, ["extensions"]) => suwayomi::change(s("do"), s("id")).map_or_else(source_err, |_| done()),
+        (true, ["extensions"]) => match owner(&env::var("EXTENSION_PASSWORD").unwrap_or_default(), s("password")) {
+            Err(e) => e,
+            Ok(()) => suwayomi::change(s("do"), s("id")).map_or_else(source_err, |_| done()),
+        },
         (_, ["title", id, rest @ ..]) => {
             let Ok(id) = id.parse::<i64>() else { return err(404, "No such title") };
             if let Err(e) = lib_title(id) { return e; }
@@ -338,9 +341,9 @@ fn main() {
 mod tests {
     #[test]
     fn extensions_need_the_password() {
-        assert!(!super::owner("", ""));
-        assert!(!super::owner("right", "wrong"));
-        assert!(super::owner("right", "right"));
+        assert!(super::owner("", "").is_err());
+        assert!(super::owner("right", "wrong").is_err());
+        assert!(super::owner("right", "right").is_ok());
     }
     #[test]
     fn upload_names_stay_in_the_folder() {
