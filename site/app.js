@@ -252,7 +252,7 @@ async function reader(id, key) {
       step((p > .5) === (mode === "ltr") ? 1 : -1);
     };
     const keys = e => { if (e.target.matches("input, select")) return; const d = { ArrowRight: mode === "ltr" ? 1 : -1, ArrowLeft: mode === "ltr" ? -1 : 1, " ": 1, ArrowDown: 1, ArrowUp: -1 }[e.key]; if (d) { e.preventDefault(); step(d); } };
-    addEventListener("keydown", keys); stop = () => removeEventListener("keydown", keys);
+    addEventListener("keydown", keys); stop = () => { removeEventListener("keydown", keys); sheet.onpointerdown = sheet.onpointerup = null; };
     jump(at);
   }
   function text() {
@@ -302,6 +302,7 @@ async function more() {
   };
   extensions(my);
 }
+let extPassword = ""; // kept only while the page is open
 async function extensions(my, q = "") {
   const box = $("#ext"); let v;
   try { v = await api("extensions"); } catch (e) { box.innerHTML = `<h2>Sources</h2><p>${esc(e.message)}</p>`; return; }
@@ -309,11 +310,13 @@ async function extensions(my, q = "") {
   const row = e => `<li><span><b>${esc(e.name)}</b><small>${esc([e.lang, e.version, e.obsolete ? "no longer maintained" : ""].filter(Boolean).join(" · "))}</small></span>${e.installed && e.update ? `<button class="quiet" data-do="update" data-id="${esc(e.id)}">Update</button>` : ""}<button class="quiet" data-do="${e.installed ? "remove" : "install"}" data-id="${esc(e.id)}">${e.installed ? "Remove" : "Install"}</button></li>`;
   const draw = () => { const w = q.toLowerCase(), l = v.extensions.filter(e => e.installed || w && e.name.toLowerCase().includes(w)); $("ul.exts", box).innerHTML = l.slice(0, 60).map(row).join("") || "<li>No extension is installed</li>"; };
   box.innerHTML = `<h2>Sources</h2><p>MangaDex, Project Gutenberg and your own files are built in. For other sites, add the address of an extension repository. An extension is a program from its author, so add only repositories that you trust.</p>
+    <input type="password" id="extpass" placeholder="Extension password" aria-label="Extension password" autocomplete="current-password">
     <ul class="repos">${v.repos.map(r => `<li><span>${esc(r)}</span><button class="quiet" data-do="unrepo" data-id="${esc(r)}">Remove</button></li>`).join("")}</ul>
     <form id="repo"><input name="u" type="url" placeholder="Repository address" aria-label="Repository address" required><button class="main">Add repository</button></form>
     ${v.extensions.length ? `<input type="search" id="extq" placeholder="Find one of ${v.extensions.length} extensions" aria-label="Find an extension" value="${esc(q)}">` : ""}<ul class="exts"></ul>`;
   draw();
-  const act = async (what, id, b) => { if (b) { b.disabled = true; b.textContent = "Working"; } try { await api("extensions", { do: what, id }); sources = null; } catch (e) { tell(e); } if (my === run) extensions(my, q); };
+  $("#extpass").value = extPassword; $("#extpass").oninput = e => { extPassword = e.target.value; };
+  const act = async (what, id, b) => { if (b) { b.disabled = true; b.textContent = "Working"; } try { await api("extensions", { do: what, id, password: extPassword }); sources = null; } catch (e) { tell(e); } if (my === run) extensions(my, q); };
   box.onclick = e => { const b = e.target.closest("[data-do]"); if (b) act(b.dataset.do, b.dataset.id, b); };
   $("#repo").onsubmit = e => { e.preventDefault(); act("repo", e.target.u.value.trim(), $("button", e.target)); };
   if ($("#extq")) $("#extq").oninput = e => { q = e.target.value.trim(); draw(); };

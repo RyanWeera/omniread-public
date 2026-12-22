@@ -163,6 +163,15 @@ fn list(q: &HashMap<String, String>) -> Reply {
     save().map_or_else(oops, |v| (200, json!(v)))
 }
 
+/// An extension is a program that runs on the server, so only the owner may add one. No password set = nobody may.
+fn owner(want: &str, got: &str) -> bool {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let ok = !want.is_empty() && want == got;
+    if !ok { thread::sleep(Duration::from_secs(1)); } // one wrong try each second, for all devices together
+    ok
+}
+
 fn api(req: &mut Request, path: &str, q: &HashMap<String, String>) -> Reply {
     let post = *req.method() == Method::Post;
     if post && path == "/api/upload" { return upload(req, q); }
@@ -186,6 +195,7 @@ fn api(req: &mut Request, path: &str, q: &HashMap<String, String>) -> Reply {
         (false, ["sources"]) => (200, json!(sources::all())),
         (false, ["list"]) => list(q),
         (false, ["extensions"]) => suwayomi::extensions().map_or_else(source_err, |v| (200, v)),
+        (true, ["extensions"]) if !owner(&env::var("EXTENSION_PASSWORD").unwrap_or_default(), s("password")) => err(403, "Wrong extension password. The owner sets EXTENSION_PASSWORD in the app's settings"),
         (true, ["extensions"]) => suwayomi::change(s("do"), s("id")).map_or_else(source_err, |_| done()),
         (_, ["title", id, rest @ ..]) => {
             let Ok(id) = id.parse::<i64>() else { return err(404, "No such title") };
@@ -326,6 +336,12 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn extensions_need_the_password() {
+        assert!(!super::owner("", ""));
+        assert!(!super::owner("right", "wrong"));
+        assert!(super::owner("right", "right"));
+    }
     #[test]
     fn upload_names_stay_in_the_folder() {
         for (a, b) in [("../../etc/x.cbz", "etc x.cbz"), ("..", ""), ("C:\\a\\b.epub", "C  a b.epub"), (".hidden.txt", "hidden.txt"), ("Nova 01.cbz", "Nova 01.cbz"), (&format!("{}.cbz", "\u{6f2b}".repeat(90)), &format!("{}.cbz", "\u{6f2b}".repeat(66)))] { assert_eq!(super::safe_name(a), b); }

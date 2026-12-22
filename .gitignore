@@ -6,3 +6,6 @@ books/
 *.sqlite*
 *.log
 graft/
+.env.*
+*.key
+*.pem

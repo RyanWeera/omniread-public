@@ -167,6 +167,7 @@ pub fn import(c: &mut Connection, list: &[Import]) -> Result<usize> {
 }
 
 /// Moves the shelf place and progress to the same title at another source. Chapters match by number.
+/// If that title is already on a shelf, it stays there.
 pub fn link(c: &mut Connection, from: i64, to: i64) -> Result<()> {
     if from == to { return Ok(()); }
     let t = c.transaction()?;
@@ -174,7 +175,7 @@ pub fn link(c: &mut Connection, from: i64, to: i64) -> Result<()> {
         ON CONFLICT DO UPDATE SET done=max(done,excluded.done)", params![from, to])?;
     t.execute("INSERT INTO entry(title,shelf,touched,upto) SELECT ?2,shelf,touched,
           CASE WHEN upto IS NULL AND shelf='completed' THEN coalesce((SELECT max(CAST(key AS REAL)) FROM progress WHERE title=?1 AND done), 1e9) ELSE upto END
-        FROM entry WHERE title=?1 ON CONFLICT DO UPDATE SET shelf=excluded.shelf, upto=excluded.upto", params![from, to])?;
+        FROM entry WHERE title=?1 ON CONFLICT DO NOTHING", params![from, to])?;
     t.execute("DELETE FROM progress WHERE title=?", [from])?;
     t.execute("DELETE FROM entry WHERE title=?", [from])?;
     t.commit()
@@ -298,5 +299,15 @@ mod tests {
         let b: i64 = c.query_row("SELECT id FROM title WHERE sid='b'", [], |r| r.get(0)).unwrap();
         set_chapters(&mut c, b, &[ch(10.0), ch(10.5), ch(11.0)]).unwrap();
         assert_eq!(chapters(&c, b).unwrap().iter().filter(|x| x["done"] == true).count(), 2);
+    }
+
+    #[test]
+    fn link_does_not_move_a_title_that_is_on_a_shelf() {
+        let (mut c, id) = setup();
+        shelve(&mut c, id, "reading").unwrap();
+        let other = upsert(&c, "none", &Found { sid: "x".into(), name: "X".into(), ..Default::default() }).unwrap();
+        shelve(&mut c, other, "watchlist").unwrap();
+        link(&mut c, other, id).unwrap();
+        assert_eq!(on(&c, id).0, "reading");
     }
 }

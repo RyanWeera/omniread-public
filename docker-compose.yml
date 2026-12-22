@@ -35,6 +35,8 @@ services:
             DATA_DIR: /data
             BOOKS_DIR: /books
             SUWAYOMI_URL: http://omniread-sources:4567
+            # Needed to add or change extensions. Set it in the app's settings on the server, never here. Empty = nobody can.
+            EXTENSION_PASSWORD: ""
         networks:
             - default
         restart: unless-stopped
@@ -53,6 +55,8 @@ services:
     omniread-sources:
         container_name: omniread-sources
         image: ghcr.io/suwayomi/suwayomi-server:stable
+        cap_drop:
+            - ALL
         security_opt:
             - no-new-privileges:true
         mem_limit: 2g
