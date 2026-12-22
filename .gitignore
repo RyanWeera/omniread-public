@@ -1,0 +1,8 @@
+target/
+data/
+books/
+.env
+*.db
+*.sqlite*
+*.log
+graft/
