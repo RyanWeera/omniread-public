@@ -37,7 +37,7 @@ pub fn bytes(url: &str, max: u64) -> Res<Vec<u8>> {
 
 fn text_of(url: &str) -> Res<String> { Ok(String::from_utf8_lossy(&bytes(url, 40 << 20)?).into_owned()) }
 
-fn s(v: &Value) -> String { v.as_str().unwrap_or_default().to_string() }
+pub fn s(v: &Value) -> String { v.as_str().unwrap_or_default().to_string() }
 
 // ---- MangaDex ----
 
@@ -66,7 +66,8 @@ fn md_found(m: &Value) -> Found {
     let (a, id) = (&m["attributes"], s(&m["id"]));
     let rel = |k: &'static str| m["relationships"].as_array().into_iter().flatten().filter(move |r| r["type"] == k);
     let mut authors: Vec<String> = rel("author").chain(rel("artist")).map(|r| s(&r["attributes"]["name"])).filter(|n| !n.is_empty()).collect();
-    authors.dedup();
+    let mut seen = std::collections::HashSet::new();
+    authors.retain(|n| seen.insert(n.clone()));
     let strip = a["tags"].as_array().into_iter().flatten().any(|t| t["attributes"]["name"]["en"] == "Long Strip");
     Found {
         cover: rel("cover_art").find_map(|r| r["attributes"]["fileName"].as_str()).map(|f| format!("https://uploads.mangadex.org/covers/{id}/{f}.512.jpg")).unwrap_or_default(),
@@ -124,7 +125,7 @@ fn md_report(url: &str, ok: bool, size: usize, t: Instant) {
 
 const PG: &str = "https://www.gutenberg.org";
 
-fn between<'a>(s: &'a str, a: &str, b: &str) -> Option<&'a str> { s.split_once(a)?.1.split_once(b).map(|x| x.0) }
+pub fn between<'a>(s: &'a str, a: &str, b: &str) -> Option<&'a str> { s.split_once(a)?.1.split_once(b).map(|x| x.0) }
 
 fn pg_entries(xml: &str) -> Vec<Found> {
     xml.split("<entry>").skip(1).filter_map(|e| {
@@ -140,11 +141,17 @@ fn pg_list(what: &str, q: &str, page: u32) -> Res<Vec<Found>> {
     text_of(&format!("{PG}/ebooks/search.opds/?{by}&start_index={}", page * 25 + 1)).map(|x| pg_entries(&x))
 }
 
+/// "Wells, H. G. (Herbert George), 1866-1946" is "H. G. Wells".
+fn pg_author(s: &str) -> String {
+    let p: Vec<&str> = s.split(", ").filter(|p| !p.contains(|c: char| c.is_ascii_digit())).map(|p| p.split(" (").next().unwrap_or(p)).collect();
+    match p[..] { [last, first, ..] => format!("{first} {last}"), _ => p.concat() }
+}
+
 fn pg_details(sid: &str) -> Res<Found> {
     let x = text_of(&format!("{PG}/ebooks/{sid}.opds"))?;
     let e = between(&x, "<entry>", "</entry>").ok_or("This book is not there")?;
-    let field = |k: &str| e.split("<p>").map(|p| text::words(p.split("</p>").next().unwrap_or(""))).find_map(|p| p.strip_prefix(k).map(|v| v.trim().trim_matches('"').to_string())).unwrap_or_default();
-    Ok(Found { sid: sid.into(), name: text::words(between(e, "<title>", "</title>").unwrap_or("Untitled")), author: field("Author:"), descr: field("Summary:"),
+    let field = |k: &str| e.split("<p>").map(|p| text::words(p.split("</p>").next().unwrap_or(""))).find_map(|p| p.strip_prefix(k).map(|v| { let v = v.trim(); v.strip_prefix('"').and_then(|m| m.strip_suffix('"')).filter(|m| !m.contains('"')).unwrap_or(v).to_string() })).unwrap_or_default();
+    Ok(Found { sid: sid.into(), name: text::words(between(e, "<title>", "</title>").unwrap_or("Untitled")), author: pg_author(&field("Author:")), descr: field("Summary:"),
         status: "completed".into(), kind: "Story".into(), cover: format!("{PG}/cache/epub/{sid}/pg{sid}.cover.medium.jpg"), alts: vec![] })
 }
 
@@ -194,7 +201,7 @@ fn natural(s: &str) -> String {
 }
 
 /// The chapter number in a file name: after "ch", "chapter", "c" or "#", or else the last number.
-fn number(name: &str) -> Option<f64> {
+pub fn number(name: &str) -> Option<f64> {
     let l = name.to_lowercase();
     let mut last = None;
     let mut i = 0;
@@ -273,10 +280,23 @@ fn my_pages(sid: &str, ch: &str) -> Res<Pages> {
 
 // ---- All sources ----
 
+type Installed = Mutex<Option<(Instant, Vec<Value>)>>;
+static INSTALLED: Installed = Mutex::new(None);
+/// The list of installed extensions changed.
+pub fn forget() { *INSTALLED.lock().unwrap() = None; }
+
+/// The installed extensions, asked again after 10 minutes. An error is not kept.
+fn installed() -> Vec<Value> {
+    if let Some((_, v)) = INSTALLED.lock().unwrap().as_ref().filter(|(t, _)| t.elapsed() < Duration::from_secs(600)) { return v.clone(); }
+    let Ok(v) = suwayomi::sources() else { return vec![] };
+    *INSTALLED.lock().unwrap() = Some((Instant::now(), v.clone()));
+    v
+}
+
 pub fn all() -> Vec<Value> {
     let mut v = vec![json!({ "id": "md", "name": "MangaDex", "about": "Manga, manhwa, manhua and webtoons" }), json!({ "id": "pg", "name": "Project Gutenberg", "about": "Classic novels and stories" }),
         json!({ "id": "my", "name": "My files", "about": "CBZ, EPUB and text files on the server" })];
-    v.extend(suwayomi::sources().unwrap_or_default());
+    v.extend(installed());
     v
 }
 
@@ -345,7 +365,7 @@ pub fn image(at: &str) -> Res<(Vec<u8>, &'static str)> {
 
 /// The cover of a title of our own: its first page.
 pub fn cover(src: &str, sid: &str, cover: &str) -> Res<(Vec<u8>, &'static str)> {
-    if src != "my" { return image(cover); }
+    if src != "my" { return image(cover).or_else(|_| image(cover)); } // a full shelf asks for many at once, and some connections drop
     let ch = my_chapters(sid)?.into_iter().next().map(|c| c.sid).unwrap_or_default();
     match my_pages(sid, &ch)? { Pages::Images(p) => image(&p[0]), _ => Err("No cover".into()) }
 }

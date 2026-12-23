@@ -8,7 +8,7 @@ mod text;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use sources::Pages;
-use std::{collections::HashMap, env, fs, io::Read, path::Path, process, sync::{Arc, LazyLock, Mutex, MutexGuard}, thread, time::{Duration, Instant}};
+use std::{collections::{BTreeMap, HashMap, HashSet}, env, fs, hash::{DefaultHasher, Hash, Hasher}, io::Read, path::Path, process, sync::{Arc, LazyLock, Mutex, MutexGuard}, thread, time::{Duration, Instant}};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 const MAX_BODY: u64 = 64 << 20; // a Paperback backup can be large
@@ -22,6 +22,7 @@ static DB: LazyLock<Mutex<Connection>> = LazyLock::new(|| {
     let c = fs::create_dir_all(&d).map_err(|e| e.to_string()).and_then(|_| db::open(&d.join("omniread.db").to_string_lossy()).map_err(|e| e.to_string()));
     Mutex::new(c.unwrap_or_else(|e| { eprintln!("cannot open the library in {}: {e}", d.display()); process::exit(1) }))
 });
+type CoverList = BTreeMap<(i64, String), (Vec<u8>, &'static str)>;
 type PageList = HashMap<(i64, String), (Instant, Arc<Vec<String>>)>;
 static PAGES: LazyLock<Mutex<PageList>> = LazyLock::new(Default::default);
 
@@ -48,7 +49,10 @@ fn title_view(id: i64, again: bool) -> Reply {
     let t = match lib_title(id) { Ok(t) => t, Err(e) => return e };
     let (src, sid) = (t["source"].as_str().unwrap_or(""), t["sid"].as_str().unwrap_or(""));
     let mut warn = Value::Null;
-    if src != "none" && (again || db::now() - t["checked"].as_i64().unwrap_or(0) > 3600) {
+    let old = src != "none" && db::now() - t["checked"].as_i64().unwrap_or(0) > 3600;
+    // A title with chapters shows at once, even when it is old: the page then asks "again" behind it. Only a new title waits for its source.
+    let wait = again || old && !lib().query_row("SELECT EXISTS(SELECT 1 FROM chapter WHERE title=?)", [id], |r| r.get(0)).unwrap_or(false);
+    if src != "none" && wait {
         if let Err(e) = refresh(id, src, sid) { eprintln!("refresh {src} {sid}: {e}"); warn = json!(e); }
     }
     let c = lib();
@@ -59,6 +63,7 @@ fn title_view(id: i64, again: bool) -> Reply {
         t["shelf"] = json!(e.as_ref().map(|x| &x.0));
         t["fresh"] = json!(e.is_some_and(|x| x.1));
         t["warn"] = warn;
+        t["old"] = json!(old && !wait);
         Ok(t)
     };
     view().map_or_else(oops, |v| (200, v))
@@ -98,11 +103,21 @@ fn page_image(id: i64, key: &str, n: usize) -> Result<(Vec<u8>, &'static str), R
     get(false).or_else(|e| if e.0 == 502 { get(true) } else { Err(e) })
 }
 
+/// Covers from a source stay in memory (at most 64 MB), so a full shelf does not ask the source again for every device.
 fn cover(id: i64) -> Result<(Vec<u8>, &'static str), Reply> {
+    static COVERS: Mutex<(usize, CoverList)> = Mutex::new((0, BTreeMap::new()));
     let t = lib_title(id)?;
     let s = |k: &str| t[k].as_str().unwrap_or("").to_string();
     if s("cover").is_empty() { return Err(err(404, "No cover")); }
-    sources::cover(&s("source"), &s("sid"), &s("cover")).map_err(source_err)
+    let at = (id, s("cover"));
+    if let Some(p) = COVERS.lock().unwrap().1.get(&at) { return Ok(p.clone()); }
+    let p = sources::cover(&s("source"), &s("sid"), &at.1).map_err(source_err)?;
+    if s("source") != "my" && p.0.len() < 4 << 20 {
+        let mut c = COVERS.lock().unwrap();
+        if c.0 + p.0.len() > 64 << 20 { *c = Default::default(); }
+        if c.1.insert(at, p.clone()).is_none() { c.0 += p.0.len(); }
+    }
+    Ok(p)
 }
 
 /// A file name from the browser, without anything that could leave the library folder.
@@ -145,20 +160,32 @@ fn upload(req: &mut Request, q: &HashMap<String, String>) -> Reply {
     }
 }
 
+/// A page of a source's list. It stays for 10 minutes, so Back and a second device do not ask the site again.
+fn found(src: &str, what: &str, q: &str, page: u32) -> Result<Arc<Vec<sources::Found>>, String> {
+    type Lists = HashMap<(String, String, String, u32), (Instant, Arc<Vec<sources::Found>>)>;
+    static LISTS: LazyLock<Mutex<Lists>> = LazyLock::new(Default::default);
+    let fresh = |t: &Instant| t.elapsed() < Duration::from_secs(600);
+    let k = (src.to_string(), what.to_string(), q.to_string(), page);
+    if let Some((_, l)) = LISTS.lock().unwrap().get(&k).filter(|(t, _)| fresh(t)) { return Ok(l.clone()); }
+    let l = Arc::new(sources::list(src, what, q, page)?);
+    if src != "my" && !l.is_empty() {
+        let mut c = LISTS.lock().unwrap();
+        c.retain(|_, (t, _)| fresh(t));
+        if c.len() < 500 { c.insert(k, (Instant::now(), l.clone())); }
+    }
+    Ok(l)
+}
+
 fn list(q: &HashMap<String, String>) -> Reply {
     let get = |k: &str| q.get(k).map_or("", String::as_str);
-    let found = match sources::list(get("src"), get("what"), get("q"), get("page").parse().unwrap_or(0).min(300)) { Ok(f) => f, Err(e) => return source_err(e) };
+    let found = match found(get("src"), get("what"), get("q"), get("page").parse().unwrap_or(0).min(300)) { Ok(f) => f, Err(e) => return source_err(e) };
     let mut c = lib();
     let mut save = || -> rusqlite::Result<Vec<Value>> {
         let t = c.transaction()?;
-        let mut out = vec![];
-        for f in &found {
-            let id = db::upsert(&t, get("src"), f)?;
-            let shelf: Option<String> = t.query_row("SELECT shelf FROM entry WHERE title=?", [id], |r| r.get(0)).optional()?;
-            out.push(json!({ "id": id, "name": f.name, "author": f.author, "kind": f.kind, "cover": !f.cover.is_empty(), "shelf": shelf }));
-        }
+        let ids = found.iter().map(|f| db::upsert(&t, get("src"), f)).collect::<rusqlite::Result<Vec<_>>>()?;
+        let on = db::shelves(&t, &ids)?;
         t.commit()?;
-        Ok(out)
+        Ok(found.iter().zip(ids).map(|(f, id)| json!({ "id": id, "name": f.name, "author": f.author, "kind": f.kind, "cover": !f.cover.is_empty(), "shelf": on.get(&id) })).collect())
     };
     save().map_or_else(oops, |v| (200, json!(v)))
 }
@@ -198,7 +225,7 @@ fn api(req: &mut Request, path: &str, q: &HashMap<String, String>) -> Reply {
         (false, ["extensions"]) => suwayomi::extensions().map_or_else(source_err, |v| (200, v)),
         (true, ["extensions"]) => match owner(&env::var("EXTENSION_PASSWORD").unwrap_or_default(), s("password")) {
             Err(e) => e,
-            Ok(()) => suwayomi::change(s("do"), s("id")).map_or_else(source_err, |_| done()),
+            Ok(()) => suwayomi::change(s("do"), s("id")).map_or_else(source_err, |_| { sources::forget(); done() }),
         },
         (_, ["title", id, rest @ ..]) => {
             let Ok(id) = id.parse::<i64>() else { return err(404, "No such title") };
@@ -275,7 +302,13 @@ fn site(req: Request, path: &str) {
         "/manifest.json" => (include_bytes!("../site/manifest.json"), "application/manifest+json"),
         _ => { let _ = req.respond(Response::from_string("Not found").with_status_code(404)); return }
     };
-    let mut res = Response::from_data(b).with_header(header("Content-Type", kind));
+    // The browser sends the tag back; when the file is still the same, it gets a short "not changed" (304).
+    let mut h = DefaultHasher::new();
+    b.hash(&mut h);
+    let tag = format!("{:x}", h.finish());
+    let same = req.headers().iter().any(|h| h.field.equiv("If-None-Match") && h.value.as_str().contains(&tag));
+    let mut res = Response::from_data(if same { &[] } else { b }).with_status_code(if same { 304 } else { 200 }).with_header(header("Content-Type", kind));
+    res.add_header(header("ETag", &format!("W/\"{tag}\"")));
     for (k, v) in [("Cache-Control", "no-cache"), ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"), ("Referrer-Policy", "no-referrer"),
         ("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")] {
         res.add_header(header(k, v));
@@ -283,41 +316,67 @@ fn site(req: Request, path: &str) {
     let _ = req.respond(res);
 }
 
-/// Finds the source of an imported title: the same name (or another known name of it) at MangaDex or an extension.
-fn find_source(id: i64, name: &str) -> Result<bool, String> {
-    let want = sources::plain(name);
-    let mut failed = None;
-    for s in sources::all() {
-        let src = s["id"].as_str().unwrap_or("");
-        if src == "pg" { continue; } // books share names too often
-        let l = match sources::list(src, "search", name, 0) { Ok(l) => l, Err(e) => { failed = Some(e); continue } };
-        let Some(f) = l.iter().find(|f| f.alts.iter().chain([&f.name]).any(|n| sources::plain(n) == want)) else { continue };
-        let mut c = lib();
-        let to = db::upsert(&c, src, f).map_err(|e| e.to_string())?;
-        db::link(&mut c, id, to).map_err(|e| e.to_string())?;
-        drop(c);
-        return refresh(to, src, &f.sid).map(|_| true);
-    }
-    failed.map_or(Ok(false), Err)
+/// Looks for a title at all sources, by all its names, and moves it to the one with the most chapters.
+/// `have`: the chapters it has now. Each site gets its questions one after the other.
+fn find_source(id: i64, src: &str, sid: &str, name: &str, have: i64, all: &[Value]) -> Result<(), String> {
+    let other = if src == "none" { lib_title(id).ok().map(|t| t["descr"].as_str().unwrap_or("").lines().map(str::to_string).collect()) }
+        else { sources::details(src, sid)?.map(|f| f.alts) }.unwrap_or_default();
+    let names: Vec<&str> = [name].into_iter().chain(other.iter().map(String::as_str)).collect();
+    let want: Vec<String> = names.iter().map(|n| sources::plain(n)).filter(|n| !n.is_empty()).collect();
+    let look = |s: &str| {
+        // Sites know the Latin names.
+        let f = names.iter().enumerate().filter(|(i, n)| *i == 0 || n.is_ascii()).take(6).find_map(|(_, q)| sources::list(s, "search", q, 0)
+            .map_err(|e| eprintln!("search {s}: {e}")).ok()?.into_iter().find(|f| f.alts.iter().chain([&f.name]).any(|n| want.contains(&sources::plain(n)))))?;
+        let l = sources::chapters(s, &f.sid).map_err(|e| eprintln!("chapters {s}: {e}")).ok()?;
+        Some((l.iter().map(|c| c.key()).collect::<HashSet<_>>().len() as i64, s.to_string(), f, l))
+    };
+    let hits: Vec<_> = thread::scope(|t| {
+        // Books share names too often.
+        let h: Vec<_> = all.iter().filter_map(|s| s["id"].as_str()).filter(|s| *s != "pg" && *s != src).map(|s| t.spawn(move || look(s))).collect();
+        h.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
+    });
+    let Some((n, to_src, f, l)) = hits.into_iter().rev().max_by_key(|h| h.0) else { return Ok(()) };
+    if n <= have && src != "none" { return Ok(()); }
+    println!("{name}: {to_src} has {n} chapters, {src} had {have}");
+    let mut c = lib();
+    let to = db::upsert(&c, &to_src, &f).map_err(|e| e.to_string())?;
+    db::link(&mut c, id, to).and_then(|_| db::set_chapters(&mut c, to, &l)).map_err(|e| e.to_string())
 }
 
-/// Looks for new chapters of every title on a shelf, one title at a time.
+/// The next title that has no source, or whose source has far fewer chapters than there are.
+fn lacking(tried: &HashMap<i64, (usize, Instant)>, n: usize) -> rusqlite::Result<Option<(i64, String, String, String, i64)>> {
+    let c = lib();
+    let mut q = c.prepare("SELECT id, source, sid, name, have FROM (SELECT t.id, t.source, t.sid, t.name, e.shelf, (SELECT count(*) FROM chapter WHERE title=t.id) have,
+          max(coalesce((SELECT max(num) FROM chapter WHERE title=t.id), 0), coalesce(iif(e.upto<1e9, e.upto, 0), 0),
+              coalesce((SELECT max(CAST(key AS REAL)) FROM progress WHERE title=t.id AND done), 0)) known
+        FROM entry e JOIN title t ON t.id=e.title WHERE t.source NOT IN ('pg','my')) WHERE have=0 OR (have<0.6*known AND shelf<>'completed')")?;
+    let l = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    // Again after a day, or when a source was added.
+    Ok(l.into_iter().find(|t: &(i64, String, String, String, i64)| tried.get(&t.0).is_none_or(|(m, at)| *m != n || at.elapsed() > Duration::from_secs(86400))))
+}
+
+/// Looks for new chapters of every title on a shelf, one title at a time, and then for better sources.
 fn watch() {
+    let mut tried = HashMap::new();
     loop {
         let next: Option<(i64, String, String, String)> = lib().query_row(
-            "SELECT id, source, sid, name FROM title t WHERE EXISTS(SELECT 1 FROM entry WHERE title=t.id)
-             AND checked < CASE source WHEN 'none' THEN ?1-86400 WHEN 'pg' THEN 1 ELSE ?1-?2 END ORDER BY checked LIMIT 1",
-            params![db::now(), RECHECK], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional().unwrap_or(None);
-        let Some((id, src, sid, name)) = next else { thread::sleep(Duration::from_secs(20)); continue };
+            db::DUE, params![db::now(), RECHECK], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional().unwrap_or(None);
+        let Some((id, src, sid, name)) = next else {
+            let all = sources::all();
+            match lacking(&tried, all.len()) {
+                Ok(Some((id, src, sid, name, have))) => {
+                    tried.insert(id, (all.len(), Instant::now()));
+                    if let Err(e) = find_source(id, &src, &sid, &name, have, &all) { eprintln!("find {name}: {e}"); }
+                    thread::sleep(Duration::from_secs(1));
+                }
+                r => { if let Err(e) = r { eprintln!("library: {e}"); } thread::sleep(Duration::from_secs(20)) }
+            }
+            continue;
+        };
         // Written first: a title that fails is not tried again and again, but in one hour.
-        let _ = lib().execute("UPDATE title SET checked=? WHERE id=?", params![db::now() - if src == "none" { 0 } else { RECHECK - 3600 }, id]);
-        let r = if src == "none" { find_source(id, &name).map(|_| ()) } else { refresh(id, &src, &sid) };
-        if let Err(e) = r {
-            eprintln!("check {name}: {e}");
-            if src == "none" { let _ = lib().execute("UPDATE title SET checked=? WHERE id=?", params![db::now() - 86400 + 3600, id]); }
-        }
-        // Titles that were only looked at in search results do not stay.
-        let _ = lib().execute("DELETE FROM title WHERE seen<? AND id NOT IN (SELECT title FROM entry) AND id NOT IN (SELECT title FROM progress)", [db::now() - 30 * 86400]);
+        let _ = lib().execute("UPDATE title SET checked=? WHERE id=?", params![db::now() - RECHECK + 3600, id]);
+        if let Err(e) = refresh(id, &src, &sid) { eprintln!("check {name}: {e}"); }
+        let _ = lib().execute(db::OLD, [db::now() - 30 * 86400]);
         thread::sleep(Duration::from_secs(1));
     }
 }

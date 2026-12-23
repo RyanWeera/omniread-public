@@ -2,6 +2,7 @@
 use crate::sources::{Chap, Found};
 use rusqlite::{params, Connection, OptionalExtension, Result};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const ALL: f64 = 1e9; // "upto" for a title that was finished before its chapter list was known
@@ -24,7 +25,11 @@ pub fn open(path: &str) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS entry(title INTEGER PRIMARY KEY REFERENCES title(id), shelf TEXT NOT NULL,
           touched INTEGER NOT NULL, fresh INTEGER NOT NULL DEFAULT 0, upto REAL);
         CREATE TABLE IF NOT EXISTS progress(title INTEGER NOT NULL REFERENCES title(id), key TEXT NOT NULL,
-          page INTEGER NOT NULL, pages INTEGER NOT NULL, done INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(title, key));",
+          page INTEGER NOT NULL, pages INTEGER NOT NULL, done INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(title, key));
+        CREATE INDEX IF NOT EXISTS chapter_ord ON chapter(title, ord);
+        CREATE INDEX IF NOT EXISTS title_checked ON title(checked);
+        CREATE INDEX IF NOT EXISTS title_seen ON title(seen);
+        CREATE INDEX IF NOT EXISTS entry_touched ON entry(touched);",
     )?;
     Ok(c)
 }
@@ -66,6 +71,11 @@ pub fn set_chapters(c: &mut Connection, id: i64, list: &[Chap]) -> Result<()> {
             "INSERT INTO progress(title,key,page,pages,done,at) SELECT e.title, c.key, 0, 0, 1, e.touched
              FROM entry e JOIN chapter c ON c.title=e.title WHERE e.title=?1 AND e.upto IS NOT NULL AND coalesce(c.num,0)<=e.upto
              ON CONFLICT DO UPDATE SET done=1", [id])?;
+        // The last chapter read stays known, also when this source does not have it. settle() needs it.
+        let upto: Option<f64> = t.query_row("SELECT upto FROM entry WHERE title=?", [id], |r| r.get(0)).optional()?.flatten();
+        if let Some(u) = upto.filter(|u| *u < ALL) {
+            t.execute("INSERT INTO progress(title,key,page,pages,done,at) VALUES(?,?,0,0,1,?) ON CONFLICT DO UPDATE SET done=1", params![id, u.to_string(), now()])?;
+        }
         t.execute("UPDATE entry SET upto=NULL WHERE title=?", [id])?;
         settle(&t, id)?;
     }
@@ -80,7 +90,10 @@ pub fn settle(c: &Connection, id: i64) -> Result<()> {
         [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
     if total == 0 { return Ok(()); }
     if unread == 0 {
-        c.execute("UPDATE entry SET shelf='completed', fresh=0 WHERE title=? AND shelf='reading'", [id])?;
+        // A source that ends before the last chapter read elsewhere is behind: that is not the end of the title.
+        c.execute("UPDATE entry SET shelf='completed', fresh=0 WHERE title=?1 AND shelf='reading'
+            AND coalesce((SELECT max(CAST(key AS REAL)) FROM progress WHERE title=?1 AND done), 0)
+              <= coalesce((SELECT max(num) FROM chapter WHERE title=?1), 1e9)", [id])?;
     } else {
         c.execute("UPDATE entry SET shelf='reading', fresh=1, touched=? WHERE title=? AND shelf='completed'", params![now(), id])?;
     }
@@ -104,13 +117,12 @@ pub fn read_page(c: &mut Connection, id: i64, key: &str, page: i64, pages: i64) 
 /// Marks chapters read or unread by hand.
 pub fn mark(c: &mut Connection, id: i64, keys: &[&str], done: bool) -> Result<()> {
     let t = c.transaction()?;
-    for k in keys {
-        if done {
-            t.execute("INSERT INTO progress(title,key,page,pages,done,at) SELECT title,key,0,0,1,?3 FROM chapter WHERE title=?1 AND key=?2
-                ON CONFLICT DO UPDATE SET done=1, at=excluded.at", params![id, k, now()])?;
-        } else {
-            t.execute("DELETE FROM progress WHERE title=? AND key=?", params![id, k])?;
-        }
+    let keys = json!(keys).to_string();
+    if done {
+        t.execute("INSERT INTO progress(title,key,page,pages,done,at) SELECT title,key,0,0,1,?3 FROM chapter
+            WHERE title=?1 AND key IN (SELECT value FROM json_each(?2)) ON CONFLICT DO UPDATE SET done=1, at=excluded.at", params![id, keys, now()])?;
+    } else {
+        t.execute("DELETE FROM progress WHERE title=? AND key IN (SELECT value FROM json_each(?))", params![id, keys])?;
     }
     // Reading order matters for a title that was not on a shelf, or only planned: it is being read now.
     if done {
@@ -141,8 +153,8 @@ pub fn shelve(c: &mut Connection, id: i64, shelf: &str) -> Result<()> {
     t.commit()
 }
 
-/// One imported title. `read`: finished chapter numbers. `upto`: every chapter up to this number is read.
-pub struct Import { pub name: String, pub author: String, pub shelf: &'static str, pub read: Vec<(f64, bool, i64, i64)>, pub upto: Option<f64>, pub touched: i64 }
+/// One imported title. `alts`: its other names. `md`: its MangaDex id, or empty. `read`: finished chapter numbers. `upto`: every chapter up to this number is read.
+pub struct Import { pub name: String, pub alts: Vec<String>, pub md: String, pub author: String, pub shelf: &'static str, pub read: Vec<(f64, bool, i64, i64)>, pub upto: Option<f64>, pub touched: i64 }
 
 /// Adds imported titles without a source; the matcher in main.rs then finds one. Never moves a title that is already on a shelf.
 pub fn import(c: &mut Connection, list: &[Import]) -> Result<usize> {
@@ -152,10 +164,14 @@ pub fn import(c: &mut Connection, list: &[Import]) -> Result<usize> {
     let mut have: std::collections::HashSet<String> = t.prepare("SELECT t.name FROM entry e JOIN title t ON t.id=e.title")?
         .query_map([], |r| r.get::<_, String>(0))?.flatten().map(|n| crate::sources::plain(&n)).collect();
     for i in list {
-        let f = Found { sid: crate::sources::plain(&i.name), name: i.name.clone(), author: i.author.clone(), ..Default::default() };
+        let mut f = Found { sid: crate::sources::plain(&i.name), name: i.name.clone(), author: i.author.clone(), ..Default::default() };
         if f.sid.is_empty() || !have.insert(f.sid.clone()) { continue; }
-        let id = upsert(&t, "none", &f)?;
-        t.execute("INSERT INTO entry(title,shelf,touched,upto) VALUES(?,?,?,?)", params![id, i.shelf, i.touched, i.upto])?;
+        // Without a source, the description holds the other names. The matcher searches for them too.
+        let src = if i.md.is_empty() { f.descr = i.alts.join("\n"); "none" } else { f.sid = i.md.clone(); "md" };
+        let id = upsert(&t, src, &f)?;
+        // A source title can be on a shelf under another name: it stays there.
+        if t.execute("INSERT INTO entry(title,shelf,touched,upto) VALUES(?,?,?,?) ON CONFLICT DO NOTHING", params![id, i.shelf, i.touched, i.upto])? == 0 { continue; }
+        t.execute("UPDATE title SET checked=0 WHERE id=?", [id])?; // the next check reads its chapters
         for (num, done, page, pages) in &i.read {
             t.execute("INSERT OR REPLACE INTO progress(title,key,page,pages,done,at) VALUES(?,?,?,?,?,?)",
                 params![id, num.to_string(), page, pages, done, i.touched])?;
@@ -181,18 +197,20 @@ pub fn link(c: &mut Connection, from: i64, to: i64) -> Result<()> {
     t.commit()
 }
 
+/// next: the first unread chapter after the last finished one, or the chapter that is open now. Reads each chapter only once.
+const SHELF: &str =
+        "WITH ch AS (SELECT c.title, c.key, c.num, c.name, c.ord, coalesce(p.done,0) done, p.page, p.pages, p.at,
+             max(iif(p.done=1, c.ord, -1)) OVER (PARTITION BY c.title) last
+           FROM entry e JOIN chapter c ON c.title=e.title LEFT JOIN progress p ON p.title=c.title AND p.key=c.key),
+         n AS (SELECT *, count(*) OVER (PARTITION BY title) total, sum(done=0) OVER (PARTITION BY title) unread,
+             row_number() OVER (PARTITION BY title ORDER BY done, at IS NULL, at DESC, ord<last, ord) place FROM ch)
+         SELECT t.id, t.name, t.kind, t.source, e.shelf, e.fresh, e.touched, t.cover<>'', coalesce(n.total,0), coalesce(n.unread,0),
+           iif(n.done=0, n.key, NULL), n.num, n.name, coalesce(n.page,0), coalesce(n.pages,0)
+         FROM entry e JOIN title t ON t.id=e.title LEFT JOIN n ON n.title=t.id AND n.place=1
+         ORDER BY e.touched DESC";
+
 pub fn shelf(c: &Connection) -> Result<Value> {
-    // next: the first unread chapter after the last finished one, or the chapter that is open now.
-    let mut q = c.prepare(
-        "WITH ch AS (SELECT c.title, c.key, c.num, c.name, c.ord, p.done, p.page, p.pages, p.at FROM entry e JOIN chapter c ON c.title=e.title
-                     LEFT JOIN progress p ON p.title=c.title AND p.key=c.key)
-         SELECT t.id, t.name, t.kind, t.source, e.shelf, e.fresh, e.touched, t.cover<>'',
-           (SELECT count(*) FROM ch WHERE title=t.id), (SELECT count(*) FROM ch WHERE title=t.id AND coalesce(done,0)=0),
-           n.key, n.num, n.name, coalesce(n.page,0), coalesce(n.pages,0)
-         FROM entry e JOIN title t ON t.id=e.title
-         LEFT JOIN ch n ON n.title=t.id AND n.key=(SELECT key FROM ch x WHERE x.title=t.id AND coalesce(x.done,0)=0
-            ORDER BY x.at IS NULL, x.at DESC, x.ord < coalesce((SELECT max(ord) FROM ch y WHERE y.title=x.title AND y.done=1), -1), x.ord LIMIT 1)
-         ORDER BY e.touched DESC")?;
+    let mut q = c.prepare(SHELF)?;
     let rows = q.query_map([], |r| Ok(json!({
         "id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?, "kind": r.get::<_, String>(2)?, "source": r.get::<_, String>(3)?,
         "shelf": r.get::<_, String>(4)?, "fresh": r.get::<_, bool>(5)?, "touched": r.get::<_, i64>(6)?, "cover": r.get::<_, bool>(7)?,
@@ -203,9 +221,22 @@ pub fn shelf(c: &Connection) -> Result<Value> {
     Ok(Value::Array(rows))
 }
 
+/// The shelf of each of these titles; a title that is on none is left out.
+pub fn shelves(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, String>> {
+    c.prepare("SELECT title, shelf FROM entry WHERE title IN (SELECT value FROM json_each(?))")?
+        .query_map([json!(ids).to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+}
+
+const CHAPTERS: &str = "SELECT c.key,c.num,c.name,c.grp,c.at,coalesce(p.done,0),coalesce(p.page,0),coalesce(p.pages,0) FROM chapter c
+    LEFT JOIN progress p ON p.title=c.title AND p.key=c.key WHERE c.title=? ORDER BY c.ord";
+/// The title on a shelf that was checked longest ago. ?1: now, ?2: seconds between checks.
+pub const DUE: &str = "SELECT id, source, sid, name FROM title t WHERE source<>'none' AND EXISTS(SELECT 1 FROM entry WHERE title=t.id)
+    AND checked < CASE source WHEN 'pg' THEN 1 ELSE ?1-?2 END ORDER BY checked LIMIT 1";
+/// Titles that were only looked at in search results do not stay.
+pub const OLD: &str = "DELETE FROM title WHERE seen<? AND id NOT IN (SELECT title FROM entry) AND id NOT IN (SELECT title FROM progress)";
+
 pub fn chapters(c: &Connection, id: i64) -> Result<Vec<Value>> {
-    c.prepare("SELECT c.key,c.num,c.name,c.grp,c.at,coalesce(p.done,0),coalesce(p.page,0),coalesce(p.pages,0) FROM chapter c
-        LEFT JOIN progress p ON p.title=c.title AND p.key=c.key WHERE c.title=? ORDER BY c.ord")?
+    c.prepare(CHAPTERS)?
         .query_map([id], |r| Ok(json!({ "key": r.get::<_, String>(0)?, "num": r.get::<_, Option<f64>>(1)?, "name": r.get::<_, String>(2)?,
             "grp": r.get::<_, String>(3)?, "at": r.get::<_, String>(4)?, "done": r.get::<_, bool>(5)?, "page": r.get::<_, i64>(6)?, "pages": r.get::<_, i64>(7)? })))?
         .collect()
@@ -248,6 +279,63 @@ mod tests {
         assert_eq!(on(&c, id), ("completed".into(), false));
     }
 
+    // The shelf query as it was before it read each chapter only once: slow, but easy to check by eye.
+    const SLOW_SHELF: &str =
+        "WITH ch AS (SELECT c.title, c.key, c.num, c.name, c.ord, p.done, p.page, p.pages, p.at FROM entry e JOIN chapter c ON c.title=e.title
+                     LEFT JOIN progress p ON p.title=c.title AND p.key=c.key)
+         SELECT t.id, t.name, t.kind, t.source, e.shelf, e.fresh, e.touched, t.cover<>'',
+           (SELECT count(*) FROM ch WHERE title=t.id), (SELECT count(*) FROM ch WHERE title=t.id AND coalesce(done,0)=0),
+           n.key, n.num, n.name, coalesce(n.page,0), coalesce(n.pages,0)
+         FROM entry e JOIN title t ON t.id=e.title
+         LEFT JOIN ch n ON n.title=t.id AND n.key=(SELECT key FROM ch x WHERE x.title=t.id AND coalesce(x.done,0)=0
+            ORDER BY x.at IS NULL, x.at DESC, x.ord < coalesce((SELECT max(ord) FROM ch y WHERE y.title=x.title AND y.done=1), -1), x.ord LIMIT 1)";
+
+    fn big() -> Connection {
+        let mut c = open(":memory:").unwrap();
+        for t in 0..100i64 {
+            let id = upsert(&c, "md", &Found { sid: t.to_string(), name: format!("T{t}"), ..Default::default() }).unwrap();
+            let l: Vec<Chap> = (0..if t % 9 == 0 { 0 } else { t * 2 }).map(|n| ch(n as f64)).collect();
+            set_chapters(&mut c, id, &l).unwrap();
+            shelve(&mut c, id, ["reading", "watchlist", "completed"][t as usize % 3]).unwrap();
+            // Holes, open chapters and equal times.
+            for n in 0..t * 2 {
+                let k = (n as f64).to_string();
+                if (n * 7 + t) % 5 < 2 { mark(&mut c, id, &[k.as_str()], n % 4 != 0).unwrap(); }
+                if t % 4 == 1 && n % 11 == 3 { read_page(&mut c, id, &k, 1, 9).unwrap(); }
+            }
+        }
+        c
+    }
+
+    #[test]
+    fn the_fast_shelf_query_gives_the_same_answer() {
+        let c = big();
+        let new = shelf(&c).unwrap();
+        let mut old: Vec<(i64, i64, i64, Option<String>)> = c.prepare(SLOW_SHELF).unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(8)?, r.get(9)?, r.get(10)?))).unwrap().map(Result::unwrap).collect();
+        let mut new: Vec<_> = new.as_array().unwrap().iter()
+            .map(|t| (t["id"].as_i64().unwrap(), t["total"].as_i64().unwrap(), t["unread"].as_i64().unwrap(), t["next"]["key"].as_str().map(str::to_string))).collect();
+        old.sort(); new.sort();
+        assert_eq!(new.len(), 100);
+        assert!(new.iter().filter(|t| t.3.is_some()).count() > 50);
+        assert_eq!(new, old);
+    }
+
+    #[test]
+    fn searched_and_sorted_columns_use_an_index() {
+        let c = big();
+        let plan = |q: &str| c.prepare(&format!("EXPLAIN QUERY PLAN {q}")).unwrap().raw_query().mapped(|r| r.get::<_, String>(3)).map(Result::unwrap).collect::<Vec<_>>().join("; ");
+        for (q, index) in [
+            (CHAPTERS, "chapter_ord"),
+            (DUE, "title_checked"),
+            (OLD, "title_seen"),
+            (SHELF, "entry_touched"),
+        ] {
+            let p = plan(q);
+            assert!(p.contains(index), "{q}: {p}");
+        }
+    }
+
     #[test]
     fn going_back_a_page_keeps_a_chapter_read() {
         let (mut c, id) = setup();
@@ -285,7 +373,7 @@ mod tests {
     #[test]
     fn import_then_link_keeps_progress() {
         let (mut c, id) = setup();
-        let mk = |name: &str, shelf, read: Vec<(f64, bool, i64, i64)>, upto| Import { name: name.into(), author: String::new(), shelf, read, upto, touched: 5 };
+        let mk = |name: &str, shelf, read: Vec<(f64, bool, i64, i64)>, upto| Import { name: name.into(), alts: vec![], md: String::new(), author: String::new(), shelf, read, upto, touched: 5 };
         let list = [mk("A!", "completed", vec![(1.0, true, 0, 0), (2.0, true, 0, 0)], None), mk("B", "reading", vec![], Some(10.5))];
         assert_eq!(import(&mut c, &list).unwrap(), 2);
         assert_eq!(import(&mut c, &list).unwrap(), 0);
@@ -299,6 +387,23 @@ mod tests {
         let b: i64 = c.query_row("SELECT id FROM title WHERE sid='b'", [], |r| r.get(0)).unwrap();
         set_chapters(&mut c, b, &[ch(10.0), ch(10.5), ch(11.0)]).unwrap();
         assert_eq!(chapters(&c, b).unwrap().iter().filter(|x| x["done"] == true).count(), 2);
+    }
+
+    #[test]
+    fn a_source_that_is_behind_does_not_complete_a_title() {
+        let (mut c, id) = setup();
+        let i = Import { name: "A".into(), alts: vec![], md: "a".into(), author: String::new(), shelf: "reading", read: (1..=9).map(|n| (n as f64, true, 0, 0)).collect(), upto: None, touched: 5 };
+        assert_eq!(import(&mut c, &[i]).unwrap(), 1);
+        set_chapters(&mut c, id, &[ch(1.0), ch(2.0)]).unwrap();
+        assert_eq!(on(&c, id).0, "reading");
+        set_chapters(&mut c, id, &(1..=9).map(|n| ch(n as f64)).collect::<Vec<_>>()).unwrap();
+        assert_eq!(on(&c, id).0, "completed");
+        // The same for a typed "B | 65".
+        let i = Import { name: "B".into(), alts: vec![], md: "b".into(), author: String::new(), shelf: "reading", read: vec![], upto: Some(65.0), touched: 5 };
+        import(&mut c, &[i]).unwrap();
+        let b: i64 = c.query_row("SELECT id FROM title WHERE sid='b'", [], |r| r.get(0)).unwrap();
+        set_chapters(&mut c, b, &[ch(1.0), ch(2.0)]).unwrap();
+        assert_eq!(on(&c, b).0, "reading");
     }
 
     #[test]

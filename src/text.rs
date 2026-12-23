@@ -54,6 +54,13 @@ pub fn words(html: &str) -> String {
 
 fn heading(s: &str) -> String { s.chars().take(90).collect::<String>().trim().to_string() }
 
+/// The name of a chapter, without what scanned books put in the same heading: page numbers in braces and picture captions.
+fn chapter(s: &str) -> String {
+    let s = s.split('{').map(|p| p.split_once('}').map_or(p, |x| x.1)).collect::<String>();
+    let s = match s.rsplit_once("CHAPTER") { Some((_, n)) if !n.trim().is_empty() => format!("Chapter {}", n.trim()), _ => s };
+    heading(&s).trim_end_matches('.').to_string()
+}
+
 /// Splits a cleaned book at its chapter headings: the highest heading level that is used at least three times.
 pub fn split(html: &str) -> Vec<Section> {
     let html = clean(html);
@@ -67,8 +74,12 @@ pub fn split(html: &str) -> Vec<Section> {
     for w in cuts.windows(2) {
         let part = &html[w[0]..w[1]];
         let end = part.find(&format!("</{}", &tag[1..])).unwrap_or(part.len());
-        let name = heading(&words(&part[..end]));
-        if ["contents", "table of contents"].contains(&name.to_lowercase().trim_end_matches('.')) { continue; }
+        let mut name = chapter(&words(&part[..end]));
+        if ["contents", "table of contents"].contains(&name.to_lowercase().as_str()) { continue; }
+        if name.is_empty() {
+            if let Some(l) = out.last_mut() { l.1.push_str(&std::mem::take(&mut carry)); l.1.push_str(part); continue; }
+            name = "Front matter".into();
+        }
         carry.push_str(part);
         if words(&part[end..]).len() < 200 { continue; }
         out.push((name, std::mem::take(&mut carry)));
@@ -158,6 +169,8 @@ mod tests {
         let s = split(&format!("<h1>Book</h1><h2>Contents</h2><p>x</p><h2>PART ONE</h2><h2>I</h2><p>{body}</p><h2>II</h2><p>{body}</p><h2>III &amp; é</h2><p>{body}</p>"));
         assert_eq!(s.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["I", "II", "III & é"]);
         assert!(s[0].1.contains("PART ONE"));
+        let s = split(&format!("<h2>{{ix}}</h2><p>{body}</p><h2>{{xxv}}</h2><p>{body}</p><h2>Chapter I.</h2><p>{body}</p><h2>He rode a horse. CHAPTERII.</h2><p>{body}</p>"));
+        assert_eq!(s.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["Front matter", "Chapter I", "Chapter II"]);
         assert_eq!(txt(&format!("Chapter 1\n\n{body}\n\nChapter 2\n\n{body}\n\nChapter 3\n\n{body}")).len(), 3);
     }
 }

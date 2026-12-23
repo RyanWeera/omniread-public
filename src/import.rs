@@ -30,7 +30,7 @@ fn list(s: &str) -> Result<Vec<Import>, String> {
             None => (l, None),
         };
         let upto = upto.or((shelf == "completed").then_some(crate::db::ALL));
-        out.push(Import { name: name.chars().take(300).collect(), author: String::new(), shelf, read: vec![], upto, touched: now() });
+        out.push(Import { name: name.chars().take(300).collect(), alts: vec![], md: String::new(), author: String::new(), shelf, read: vec![], upto, touched: now() });
     }
     Ok(out)
 }
@@ -82,9 +82,15 @@ fn backup(raw: &[u8]) -> Result<Vec<Import>, String> {
             .or_else(|| infos.get(l["id"].as_str().unwrap_or(key)));
         let Some(info) = info else { continue };
         let Some(name) = info["titles"][0].as_str().filter(|n| !n.is_empty()) else { continue };
-        let ids = first.into_iter().chain(l["secondarySources"].as_array().into_iter().flatten().filter_map(|s| s["id"].as_str()));
+        let mut ids: Vec<&str> = first.into_iter().chain(l["secondarySources"].as_array().into_iter().flatten().filter_map(|s| s["id"].as_str())).collect();
+        let md = ids.iter().filter_map(|i| srcs.get(*i)).filter(|s| s["sourceId"] == "MangaDex").filter_map(|s| s["mangaId"].as_str())
+            .find(|m| m.len() == 36 && m.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')).unwrap_or("").to_string();
+        // The same title read at a source that is not in the library any more counts too.
+        ids.extend(read.keys().filter(|s| srcs.get(**s).and_then(|s| infos.get(s["mangaInfo"]["id"].as_str()?)?["titles"][0].as_str()).is_some_and(|n| plain(n) == plain(name))));
+        let alts = info["titles"].as_array().into_iter().flatten().skip(1).filter_map(|n| n.as_str())
+            .map(|n| n.trim_start_matches("Alternative :").trim().to_string()).filter(|n| !plain(n).is_empty() && n != name).take(30).collect();
         let mut got: HashMap<u64, (f64, bool, i64, i64)> = HashMap::new();
-        for (k, v) in ids.filter_map(|i| read.get(i)).flatten() { got.entry(*k).and_modify(|e| e.1 |= v.1).or_insert(*v); }
+        for (k, v) in ids.iter().filter_map(|i| read.get(*i)).flatten() { got.entry(*k).and_modify(|e| e.1 |= v.1).or_insert(*v); }
         let tab = l["libraryTabs"].as_array().into_iter().flatten()
             // A title names its tabs by id; the names are in a table of their own.
             .filter_map(|t| t["name"].as_str().or_else(|| { let id = t["id"].as_str().or(t.as_str())?; tabs.get(id).map_or(Some(id), |t| t["name"].as_str()) }))
@@ -93,8 +99,11 @@ fn backup(raw: &[u8]) -> Result<Vec<Import>, String> {
         let shelf = if is(&["complete", "finish", "done"]) { "completed" } else if is(&["plan", "watch", "want", "later", "to read"]) { "watchlist" }
             else if is(&["reading"]) || !got.is_empty() { "reading" } else { "watchlist" };
         let when = ["lastRead", "dateBookmarked"].iter().filter_map(|k| l[k].as_f64()).find(|t| *t > 0.0).map_or(now(), |t| (if t < 1e9 { t + APPLE } else { t }) as i64);
-        out.push(Import { name: name.into(), author: info["author"].as_str().unwrap_or("").into(), shelf, read: got.into_values().collect(), upto: None, touched: when.min(now()) });
+        // Completed means read up to the last chapter read, so a newer chapter moves it back to Reading.
+        let upto = (shelf == "completed").then(|| got.values().filter(|r| r.1).map(|r| r.0).reduce(f64::max).unwrap_or(crate::db::ALL));
+        out.push(Import { name: name.into(), alts, md, author: info["author"].as_str().unwrap_or("").into(), shelf, read: got.into_values().collect(), upto, touched: when.min(now()) });
     }
+    out.sort_by_key(|i| i.md.is_empty()); // of two titles with one name, the one with a known source stays
     Ok(out)
 }
 
@@ -108,19 +117,20 @@ mod tests {
         let mut w = zip::ZipWriter::new(Cursor::new(vec![]));
         for (n, s) in [
             ("__LIBRARY_MANGA_V4", r#"{"l1":{"id":"i1","primarySource":{"id":"s1"},"libraryTabs":[],"lastRead":600000000.0},"l2":{"id":"i2","primarySource":{"id":"s2"},"libraryTabs":[{"name":"Finished"}]},"l3":{"id":"i3","primarySource":{"id":"s3"}},"l4":{"id":"i4","primarySource":{"id":"s4"},"libraryTabs":["T1"]}}"#),
-            ("__MANGA_INFO_V4", r#"{"i1":{"titles":["Lily"],"rating":"5"},"i2":{"titles":["Done One"]},"i3":{"titles":["New One"]},"i4":{"titles":["By Tab Id"]}}"#),
+            ("__MANGA_INFO_V4", r#"{"i9":{"titles":["Lily!"]},"i1":{"titles":["Lily","Alternative : Yuri","/"],"rating":"5"},"i2":{"titles":["Done One"]},"i3":{"titles":["New One"]},"i4":{"titles":["By Tab Id"]}}"#),
             ("__LIBRARY_TAB_V4", r#"{"T1":{"id":"T1","name":"Completed","sortOrder":1}}"#),
-            ("__SOURCE_MANGA_V4", r#"{"s1":{"mangaInfo":{"id":"i1"}},"s2":{"mangaInfo":{"id":"i2"}},"s3":{"mangaInfo":{"id":"i3"}}}"#),
-            ("__CHAPTER_V4", r#"{"c1":{"chapNum":1,"sourceManga":{"id":"s1"}},"c2":{"chapNum":"2.5","sourceManga":{"id":"s1"}},"c2b":{"chapNum":2.5,"sourceManga":{"id":"s1"}}}"#),
+            ("__SOURCE_MANGA_V4", r#"{"s1":{"sourceId":"MangaDex","mangaId":"00000000-0000-4000-8000-000000000001","mangaInfo":{"id":"i1"}},"s9":{"mangaInfo":{"id":"i9"}},"s2":{"mangaInfo":{"id":"i2"}},"s3":{"mangaInfo":{"id":"i3"}}}"#),
+            ("__CHAPTER_V4", r#"{"c1":{"chapNum":1,"sourceManga":{"id":"s1"}},"c2":{"chapNum":"2.5","sourceManga":{"id":"s1"}},"c2b":{"chapNum":2.5,"sourceManga":{"id":"s1"}},"c3":{"chapNum":3,"sourceManga":{"id":"s9"}}}"#),
             ("__CHAPTER_PROGRESS_MARKER_V4-1", r#"{"a":{"chapter":{"id":"c1"},"completed":true},"b":{"chapter":{"id":"c2"},"completed":false,"lastPage":4,"totalPages":9}}"#),
-            ("__CHAPTER_PROGRESS_MARKER_V4-2", r#"{"c":{"chapter":{"id":"c2b"},"completed":false,"lastPage":0}}"#),
+            ("__CHAPTER_PROGRESS_MARKER_V4-2", r#"{"c":{"chapter":{"id":"c2b"},"completed":false,"lastPage":0},"d":{"chapter":{"id":"c3"},"completed":true}}"#),
         ] { w.start_file(n, zip::write::SimpleFileOptions::default()).unwrap(); w.write_all(s.as_bytes()).unwrap(); }
         let l = read(&w.finish().unwrap().into_inner()).unwrap();
         let get = |n: &str| l.iter().find(|i| i.name == n).unwrap();
         assert_eq!(get("By Tab Id").shelf, "completed");
         let mut r = get("Lily").read.clone();
         r.sort_by(|a, b| a.0.total_cmp(&b.0));
-        assert_eq!(r, [(1.0, true, 0, 0), (2.5, false, 4, 9)]);
+        assert_eq!(r, [(1.0, true, 0, 0), (2.5, false, 4, 9), (3.0, true, 0, 0)]);
+        assert_eq!((get("Lily").md.len(), &get("Lily").alts[..], get("Done One").upto), (36, &["Yuri".to_string()][..], Some(crate::db::ALL)));
         assert_eq!((get("Lily").shelf, get("Lily").touched), ("reading", 1_578_307_200));
         assert_eq!((get("Done One").shelf, get("New One").shelf), ("completed", "watchlist"));
     }

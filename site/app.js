@@ -42,7 +42,7 @@ document.addEventListener("error", e => { if (e.target.closest?.(".cover, .hero"
 // ---- Library ----
 function nextLine(t) {
   if (t.source === "none") return "Needs a source";
-  if (!t.total) return "Not started";
+  if (!t.total) return "No chapters yet";
   if (t.shelf === "completed") return `${t.total} chapter${t.total > 1 ? "s" : ""} read`;
   return t.unread === t.total && !t.next?.page ? `${t.total} chapter${t.total > 1 ? "s" : ""}` : `${t.unread} left`;
 }
@@ -54,11 +54,11 @@ async function library(shelf) {
   const story = now?.kind === "Story", pct = now?.next.pages ? Math.round((now.next.page + 1) / now.next.pages * 100) : 0;
   const empty = { reading: ["Nothing open right now", "Start any chapter and the title appears here by itself."], watchlist: ["No plans yet", "Open a title and choose Watchlist to keep it for later."],
     completed: ["Nothing finished yet", "Read every chapter of a title and it moves here by itself. A new chapter moves it back to Reading."] }[shelf];
-  page.innerHTML = `${now && shelf === "reading" ? `<section class="hero">${now.cover ? `<img class="wash" src="/api/title/${now.id}/cover" alt="">` : ""}
+  const tabs = `<header class="top"><h1>Library</h1></header><div class="tabs" role="tablist">${Object.entries(SHELVES).map(([k, n]) => `<a role="tab" aria-selected="${k === shelf}" href="#/${k}">${n}<i>${of(k).length}</i></a>`).join("")}</div>`;
+  page.innerHTML = `${tabs}${now && shelf === "reading" ? `<section class="hero">${now.cover ? `<img class="wash" src="/api/title/${now.id}/cover" alt="" fetchpriority="high">` : ""}
       <a class="cover" href="#/t/${now.id}" tabindex="-1" aria-hidden="true"><b>${esc(now.name)}</b>${cover(now)}</a>
-      <div><p class="dim">${now.fresh ? "New chapter" : "Continue reading"}</p><h1>${esc(now.name)}</h1><p>${esc(chapterLabel(now.next, story))}${now.next.pages && !story ? `, page ${now.next.page + 1} of ${now.next.pages}` : ""}</p>
+      <div><p class="dim">${now.fresh ? "New chapter" : now.next.page || now.unread < now.total ? "Continue reading" : "Up next"}</p><h2>${esc(now.name)}</h2><p>${esc(chapterLabel(now.next, story))}${now.next.pages && !story ? `, page ${now.next.page + 1} of ${now.next.pages}` : ""}</p>
       ${pct ? `<progress max="100" value="${pct}" aria-label="Chapter progress"></progress>` : ""}<a class="main" href="#/r/${now.id}/${encodeURIComponent(now.next.key)}">${now.next.page ? "Continue" : "Read"}</a></div></section>` : ""}
-    <div class="tabs" role="tablist">${Object.entries(SHELVES).map(([k, n]) => `<a role="tab" aria-selected="${k === shelf}" href="#/${k}">${n}<i>${of(k).length}</i></a>`).join("")}</div>
     ${of(shelf).length ? `<div class="grid">${of(shelf).map(t => card(t, nextLine(t))).join("")}</div>`
       : `<div class="empty"><h2>${empty[0]}</h2><p>${empty[1]}</p><a class="main" href="#/discover">Find something to read</a>${all.length ? "" : '<a class="link" href="#/more">Bring in a Paperback library</a>'}</div>`}`;
 }
@@ -120,44 +120,59 @@ async function search(q = "", src = "") {
 
 // ---- Title page ----
 let newest = localStorage.getItem("or-newest") !== "0";
-async function title(id, again) {
-  const my = run;
+// A button changes the page first and saves behind it. saved: the last answer of the server; made: how many changes there were; saving: how many still wait.
+let saved, made = 0, saving = 0, queue = Promise.resolve();
+async function title(id, again, known) {
+  const my = run, n = made;
   if (!$(".title")) page.innerHTML = '<p class="end">Opening</p>';
-  const t = await api(`title/${id}${again ? "?again" : ""}`);
-  if (my !== run) return;
+  const t = known || await api(`title/${id}${again ? "?again" : ""}`);
+  if (my !== run || !known && n !== made) return; // a change after the question: its save asks again
+  if (!known) saved = t;
   const story = t.kind === "Story", ch = t.chapters, left = ch.filter(c => !c.done);
   const last = ch.findLastIndex(c => c.done), next = ch.filter(c => !c.done && c.page).pop() || ch.slice(last + 1).find(c => !c.done) || left[0];
   const src = (await getSources()).find(s => s.id === t.source)?.name;
   if (my !== run) return;
-  const bits = [t.author, t.kind, t.status && t.status[0].toUpperCase() + t.status.slice(1).toLowerCase(), src].filter(Boolean);
-  const top = scrollY;
-  page.innerHTML = `<article class="title"><header>${t.cover ? `<img class="wash" src="/api/title/${id}/cover" alt="">` : ""}<span class="cover"><b>${esc(t.name)}</b>${cover(t)}</span>
+  const bits = [t.author, t.kind, t.status && (/^completed$/i.test(t.status) ? "Finished" : t.status[0].toUpperCase() + t.status.slice(1).toLowerCase()), src].filter(Boolean);
+  const top = scrollY; document.title = `${t.name} - Omniread`;
+  page.innerHTML = `<article class="title"><header>${t.cover ? `<img class="wash" src="/api/title/${id}/cover" alt="" fetchpriority="high">` : ""}<span class="cover"><b>${esc(t.name)}</b>${cover(t)}</span>
       <div class="info"><h1>${esc(t.name)}</h1><p class="dim">${bits.map(esc).join(" · ")}</p>
-      ${next ? `<a class="main" href="#/r/${id}/${encodeURIComponent(next.key)}">${next.page ? "Continue" : last < 0 ? "Start" : "Read"} ${esc(chapterLabel(next, story))}</a>` : ch.length ? `<a class="quiet" href="#/r/${id}/${encodeURIComponent(ch[0].key)}">Read again</a>` : ""}
+      ${next ? `<a class="main" href="#/r/${id}/${encodeURIComponent(next.key)}">${story && last < 0 && !next.page ? "Start reading" : `${next.page ? "Continue" : last < 0 ? "Start" : "Read"} ${esc(chapterLabel(next, story))}`}</a>` : ch.length ? `<a class="quiet" href="#/r/${id}/${encodeURIComponent(ch[0].key)}">Read again</a>` : ""}
       <div class="shelfpick" role="group" aria-label="Shelf">${["watchlist", "reading", "completed"].map(k => `<button data-shelf="${k}" aria-pressed="${t.shelf === k}">${SHELVES[k]}</button>`).join("")}</div>
       ${t.shelf ? '<button class="link" data-shelf="">Remove from library</button>' : ""}</div></header>
     ${t.warn ? `<p class="warn">New chapters could not be checked: ${esc(t.warn)}</p>` : ""}
-    ${t.descr ? `<p class="descr" role="button" tabindex="0" aria-expanded="false">${esc(t.descr)}</p>` : ""}
+    ${t.descr ? `<p class="descr">${esc(t.descr)}</p><button class="link" id="desc" aria-expanded="false" hidden>Read more</button>` : ""}
     ${t.source === "none" ? `<div class="empty"><h2>This title needs a source</h2><p>It came from an import, and no source has a title with the same name yet. Search for it and choose the right one. Your progress moves with it.</p>
       <form class="find"><input type="search" name="q" value="${esc(t.name)}" aria-label="Search"><button class="main">Search</button></form><div id="pick"></div></div>`
-    : `<div class="chaph"><h2>${ch.length} chapter${ch.length === 1 ? "" : "s"}${left.length && left.length < ch.length ? `<small>${left.length} unread</small>` : ""}</h2><button class="link" id="order">${newest ? "Newest first" : "Oldest first"}</button><button class="link" id="again">Check now</button></div>
+    : `<div class="chaph"><h2>${ch.length || "No"} chapter${ch.length === 1 ? "" : "s"}${left.length && left.length < ch.length ? `<small>${left.length} unread</small>` : ""}</h2>${story || ch.length < 2 ? "" : `<button class="link" id="order">${newest ? "Newest first" : "Oldest first"}</button>`}<button class="link" id="again">Check now</button></div>
       ${ch.length ? `<ol class="chapters">${(newest && !story ? [...ch].reverse() : ch).map(c => `<li class="${c.done ? "done" : ""}"><a href="#/r/${id}/${encodeURIComponent(c.key)}"><b>${esc(chapterLabel(c, story))}</b>
         <small>${[c.num != null && !story ? c.name : "", c.grp, c.at, !c.done && c.page ? (story ? `${c.page + 1}% read` : `page ${c.page + 1} of ${c.pages}`) : ""].filter(Boolean).map(esc).join(" · ")}</small></a>
         <button data-key="${esc(c.key)}" aria-label="${c.done ? "Mark as unread" : "Mark as read"}" aria-pressed="${c.done}">${icon("check")}</button></li>`).join("")}</ol>
         ${left.length ? '<p class="dim hint">Hold a check mark to mark every chapter up to there as read.</p>' : ""}`
-      : `<p class="end">This source has no English chapters that can be read here. Try the same title from another source.</p>`}`}</article>`;
+      : `<div class="empty"><p>${esc(src || "This source")} has no English chapters of this title to read here.</p><a class="main" href="#/search/${encodeURIComponent(t.name)}">Search every source</a></div>`}`}</article>`;
   if (top) scrollTo(0, top);
-  const act = (path, body) => api(`title/${id}/${path}`, body).then(() => my === run && title(id)).catch(tell);
-  $$("[data-shelf]").forEach(b => b.onclick = () => act("shelf", { shelf: b.dataset.shelf }));
-  const d = $(".descr"); if (d) { d.onclick = () => d.setAttribute("aria-expanded", d.classList.toggle("open")); d.onkeydown = e => e.key === "Enter" && d.click(); }
+  const act = (path, body, change) => {
+    const now = structuredClone(t); change(now); made++; saving++;
+    title(id, false, now);
+    const end = () => { if (!--saving && my === run) title(id).catch(() => my === run && title(id, false, saved)); };
+    queue = queue.then(() => api(`title/${id}/${path}`, body)).catch(tell).then(end);
+  };
+  const mark = (keys, done) => act("mark", { keys, done }, v => v.chapters.forEach(c => { if (keys.includes(c.key)) { c.done = done; if (!done) c.page = 0; } }));
+  $$("[data-shelf]").forEach(b => b.onclick = () => act("shelf", { shelf: b.dataset.shelf }, v => { v.shelf = b.dataset.shelf; if (v.shelf === "completed") v.chapters.forEach(c => c.done = true); }));
+  // The chapter list is older than an hour: it is on the page already, and new chapters come in when the source answers.
+  if (t.old) api(`title/${id}?again`).then(v => {
+    const same = x => JSON.stringify({ ...x, checked: 0, old: false });
+    if (my !== run || same(v) === same(t)) return;
+    if (made === n) title(id, false, saved = v); else if (!saving) title(id).catch(tell);
+  }).catch(() => {});
+  const d = $(".descr"), db = $("#desc"); if (d) { db.hidden = d.scrollHeight <= d.clientHeight; db.onclick = d.onclick = () => { if (db.hidden || String(getSelection())) return; const on = d.classList.toggle("open"); db.setAttribute("aria-expanded", on); db.textContent = on ? "Show less" : "Read more"; }; }
   if ($("#order")) $("#order").onclick = () => { newest = !newest; localStorage.setItem("or-newest", newest ? "1" : "0"); title(id); };
   if ($("#again")) $("#again").onclick = e => { e.target.textContent = "Checking"; title(id, true).catch(tell); };
   $$(".chapters button").forEach(b => {
     const k = b.dataset.key, done = b.getAttribute("aria-pressed") === "true"; let timer, held = false;
-    b.onpointerdown = () => { held = false; timer = setTimeout(() => { held = true; act("mark", { keys: ch.slice(0, ch.findIndex(c => c.key === k) + 1).map(c => c.key), done: true }); }, 550); };
+    b.onpointerdown = () => { held = false; timer = setTimeout(() => { held = true; mark(ch.slice(0, ch.findIndex(c => c.key === k) + 1).map(c => c.key), true); }, 550); };
     b.onpointerup = b.onpointerleave = b.onpointercancel = () => clearTimeout(timer);
     b.oncontextmenu = e => e.preventDefault();
-    b.onclick = () => held || act("mark", { keys: [k], done: !done });
+    b.onclick = () => held || mark([k], !done);
   });
   const f = $(".title .find"); if (f) f.onsubmit = async e => {
     e.preventDefault(); const pick = $("#pick"); pick.innerHTML = '<p class="end">Searching</p>';
@@ -180,6 +195,7 @@ async function reader(id, key) {
   if (my !== run) return;
   const story = "html" in got, total = story ? 100 : got.pages || 0, next = t.chapters[i + 1], prev = t.chapters[i - 1];
   const go = x => location.replace(`#/r/${id}/${encodeURIComponent(x.key)}`);
+  document.title = `${t.name} - Omniread`;
   let at = c.done || c.page >= total ? 0 : c.page, sent = -1, timer;
 
   const name = chapterLabel(c, t.kind === "Story");
@@ -309,7 +325,7 @@ async function extensions(my, q = "") {
   if (my !== run) return;
   const row = e => `<li><span><b>${esc(e.name)}</b><small>${esc([e.lang, e.version, e.obsolete ? "no longer maintained" : ""].filter(Boolean).join(" · "))}</small></span>${e.installed && e.update ? `<button class="quiet" data-do="update" data-id="${esc(e.id)}">Update</button>` : ""}<button class="quiet" data-do="${e.installed ? "remove" : "install"}" data-id="${esc(e.id)}">${e.installed ? "Remove" : "Install"}</button></li>`;
   const draw = () => { const w = q.toLowerCase(), l = v.extensions.filter(e => e.installed || w && e.name.toLowerCase().includes(w)); $("ul.exts", box).innerHTML = l.slice(0, 60).map(row).join("") || "<li>No extension is installed</li>"; };
-  box.innerHTML = `<h2>Sources</h2><p>MangaDex, Project Gutenberg and your own files are built in. For other sites, add the address of an extension repository. An extension is a program from its author, so add only repositories that you trust.</p>
+  box.innerHTML = `<h2>Sources</h2><p>MangaDex, Project Gutenberg and your own files are built in. For other sites, add the address of an extension repository. An extension is a program from its author, so add only repositories that you trust. The password is EXTENSION_PASSWORD in the settings of the Omniread app.</p>
     <input type="password" id="extpass" placeholder="Extension password" aria-label="Extension password" autocomplete="current-password">
     <ul class="repos">${v.repos.map(r => `<li><span>${esc(r)}</span><button class="quiet" data-do="unrepo" data-id="${esc(r)}">Remove</button></li>`).join("")}</ul>
     <form id="repo"><input name="u" type="url" placeholder="Repository address" aria-label="Repository address" required><button class="main">Add repository</button></form>
@@ -326,7 +342,7 @@ async function extensions(my, q = "") {
 const places = {}; let spot = history.state?.spot || 0; // scroll place of every history step, so Back returns to it
 history.scrollRestoration = "manual";
 async function route() {
-  leave?.(); leave = null; const my = ++run; document.body.className = "";
+  leave?.(); leave = null; const my = ++run; document.title = "Omniread"; document.body.className = "";
   const [a = "", b, c] = location.hash.slice(2).split("/").map(s => { try { return decodeURIComponent(s); } catch { return s; } });
   const tab = a === "discover" ? 1 : a === "search" ? 2 : a === "more" ? 3 : a === "t" ? -1 : 0;
   nav.hidden = a === "r";
