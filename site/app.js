@@ -163,6 +163,8 @@ async function title(id, again, known) {
       : `<div class="empty"><p>${esc(src || "This source")} has no English chapters of this title to read here.</p><a class="main" href="#/search/${encodeURIComponent(t.name)}">Search every source</a></div>`}`}</article>`;
   if (top) scrollTo(0, top);
   const same = first && $$(".chapters button").find(b => b.dataset.key === first.dataset.key); if (same) scrollBy(0, y(same) - was);
+  // A list that fits the screen cannot scroll, so its rows did move: a tap in the next moment was aimed at the old place.
+  const moved = same && Math.abs(y(same) - was) > 4 ? Date.now() + 300 : 0;
   const act = (path, body, change) => {
     const now = structuredClone(t); change(now); made++; saving++;
     title(id, false, now);
@@ -183,10 +185,10 @@ async function title(id, again, known) {
   if ($("#again")) $("#again").onclick = e => { e.target.textContent = "Checking"; title(id, true).catch(tell); };
   $$(".chapters button").forEach(b => {
     const k = b.dataset.key, done = b.getAttribute("aria-pressed") === "true"; let timer, held = false;
-    b.onpointerdown = () => { held = false; timer = setTimeout(() => { if (!b.isConnected) return; held = true; mark(ch.slice(0, ch.findIndex(c => c.key === k) + 1).map(c => c.key), true); }, 550); };
+    b.onpointerdown = () => { held = Date.now() < moved; if (!held) timer = setTimeout(() => { if (!b.isConnected) return; held = true; mark(ch.slice(0, ch.findIndex(c => c.key === k) + 1).map(c => c.key), true); }, 550); };
     b.onpointerup = b.onpointerleave = b.onpointercancel = () => clearTimeout(timer);
     b.oncontextmenu = e => e.preventDefault();
-    b.onclick = () => held || mark([k], !done);
+    b.onclick = () => { if (!held) mark([k], !done); held = false; };
   });
   const f = $(".title .find"); if (f) f.onsubmit = async e => {
     e.preventDefault(); const pick = $("#pick"); pick.innerHTML = '<p class="end">Searching</p>';

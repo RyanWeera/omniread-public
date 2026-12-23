@@ -49,7 +49,7 @@ pub fn words(html: &str) -> String {
         match c { '<' => { tag = true; out.push(' ') } '>' if tag => tag = false, _ if !tag => out.push(c), _ => {} }
     }
     let s = out.split_whitespace().collect::<Vec<_>>().join(" ");
-    s.replace("&nbsp;", " ").replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+    s.replace("&nbsp;", " ").replace("&quot;", "\"").replace("&#39;", "'").replace("&#039;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 }
 
 fn heading(s: &str) -> String { s.chars().take(90).collect::<String>().trim().to_string() }
@@ -157,6 +157,7 @@ mod tests {
 
     #[test]
     fn nothing_active_survives() {
+        assert_eq!(words("<b>dragon&#039;s</b> &#39;x&#39;"), "dragon's 'x'");
         let h = clean("<p onclick=x()>Hi <script>alert('<p>')</script><img src=x onerror=y><a href='javascript:z'>there</a> 1 < 2 &amp; <SVG/onload=q><b>B</b></svg></P><scr<script>ipt>");
         assert!(!h.contains("onclick") && !h.contains("alert") && !h.contains("img") && !h.contains("javascript") && !h.contains("onload"), "{h}");
         assert!(h.starts_with("<p>Hi there 1 &lt; 2 &amp;"), "{h}");
