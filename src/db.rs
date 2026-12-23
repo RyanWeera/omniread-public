@@ -197,16 +197,18 @@ pub fn link(c: &mut Connection, from: i64, to: i64) -> Result<()> {
     t.commit()
 }
 
-/// next: the first unread chapter after the last finished one, or the chapter that is open now. Reads each chapter only once.
+/// next: the first unread chapter after the last finished one, or the chapter that is open now. Counts first, then one search per title.
 const SHELF: &str =
-        "WITH ch AS (SELECT c.title, c.key, c.num, c.name, c.ord, coalesce(p.done,0) done, p.page, p.pages, p.at,
-             max(iif(p.done=1, c.ord, -1)) OVER (PARTITION BY c.title) last
-           FROM entry e JOIN chapter c ON c.title=e.title LEFT JOIN progress p ON p.title=c.title AND p.key=c.key),
-         n AS (SELECT *, count(*) OVER (PARTITION BY title) total, sum(done=0) OVER (PARTITION BY title) unread,
-             row_number() OVER (PARTITION BY title ORDER BY done, at IS NULL, at DESC, ord<last, ord) place FROM ch)
-         SELECT t.id, t.name, t.kind, t.source, e.shelf, e.fresh, e.touched, t.cover<>'', coalesce(n.total,0), coalesce(n.unread,0),
-           iif(n.done=0, n.key, NULL), n.num, n.name, coalesce(n.page,0), coalesce(n.pages,0)
-         FROM entry e JOIN title t ON t.id=e.title LEFT JOIN n ON n.title=t.id AND n.place=1
+        "WITH n AS (SELECT e.title, count(*) total, sum(coalesce(p.done,0)=0) unread, max(iif(p.done=1, c.ord, -1)) last,
+             max(iif(p.done=0, p.at, NULL)) open
+           FROM entry e JOIN chapter c ON c.title=e.title LEFT JOIN progress p ON p.title=c.title AND p.key=c.key GROUP BY e.title),
+         k AS (SELECT n.*, (SELECT key FROM (SELECT c.key, c.ord, p.at IS NOT n.open other, c.ord<n.last before
+             FROM chapter c LEFT JOIN progress p ON p.title=c.title AND p.key=c.key WHERE c.title=n.title AND coalesce(p.done,0)=0)
+             ORDER BY other, before, ord LIMIT 1) next FROM n)
+         SELECT t.id, t.name, t.kind, t.source, e.shelf, e.fresh, e.touched, t.cover<>'', coalesce(k.total,0), coalesce(k.unread,0),
+           k.next, c.num, c.name, coalesce(p.page,0), coalesce(p.pages,0)
+         FROM entry e JOIN title t ON t.id=e.title LEFT JOIN k ON k.title=t.id
+         LEFT JOIN chapter c ON c.title=k.title AND c.key=k.next LEFT JOIN progress p ON p.title=k.title AND p.key=k.next
          ORDER BY e.touched DESC";
 
 pub fn shelf(c: &Connection) -> Result<Value> {
