@@ -122,11 +122,20 @@ async function search(q = "", src = "") {
 let newest = localStorage.getItem("or-newest") !== "0";
 // A button changes the page first and saves behind it. saved: the last answer of the server; made: how many changes there were; saving: how many still wait.
 let saved, made = 0, saving = 0, queue = Promise.resolve();
+let drawn; // the order of the chapters on the page
+let asked; // the page visit (run) that already asked the source behind an old list
+// A redraw waits for the finger: a new list under it would take the tap for another chapter, or for a hold.
+let pressed = false;
+addEventListener("pointerdown", () => pressed = true, true);
+for (const e of ["pointerup", "pointercancel"]) addEventListener(e, () => setTimeout(() => pressed = false, 50), true);
+const lifted = async () => { for (let i = 0; pressed && i < 40; i++) await new Promise(r => setTimeout(r, 50)); };
 async function title(id, again, known) {
   const my = run, n = made;
   if (!$(".title")) page.innerHTML = '<p class="end">Opening</p>';
   const t = known || await api(`title/${id}${again ? "?again" : ""}`);
-  if (my !== run || !known && n !== made) return; // a change after the question: its save asks again
+  if (!known) await lifted();
+  if (my !== run) return;
+  if (!known && n !== made) return again && !saving ? title(id) : undefined; // a change after the question: its save asks again
   if (!known) saved = t;
   const story = t.kind === "Story", ch = t.chapters, left = ch.filter(c => !c.done);
   const last = ch.findLastIndex(c => c.done), next = ch.filter(c => !c.done && c.page).pop() || ch.slice(last + 1).find(c => !c.done) || left[0];
@@ -134,6 +143,9 @@ async function title(id, again, known) {
   if (my !== run) return;
   const bits = [t.author, t.kind, t.status && (/^completed$/i.test(t.status) ? "Finished" : t.status[0].toUpperCase() + t.status.slice(1).toLowerCase()), src].filter(Boolean);
   const top = scrollY; document.title = `${t.name} - Omniread`;
+  // New chapters come in above the others: the first one on the screen keeps its place, so a tap lands where it was aimed.
+  const y = b => b.getBoundingClientRect().top, first = (!known || known === saved) && drawn === newest && $$(".chapters button").find(b => y(b) > 0 && y(b) < innerHeight), was = first && y(first);
+  drawn = newest;
   page.innerHTML = `<article class="title"><header>${t.cover ? `<img class="wash" src="/api/title/${id}/cover" alt="" fetchpriority="high">` : ""}<span class="cover"><b>${esc(t.name)}</b>${cover(t)}</span>
       <div class="info"><h1>${esc(t.name)}</h1><p class="dim">${bits.map(esc).join(" · ")}</p>
       ${next ? `<a class="main" href="#/r/${id}/${encodeURIComponent(next.key)}">${story && last < 0 && !next.page ? "Start reading" : `${next.page ? "Continue" : last < 0 ? "Start" : "Read"} ${esc(chapterLabel(next, story))}`}</a>` : ch.length ? `<a class="quiet" href="#/r/${id}/${encodeURIComponent(ch[0].key)}">Read again</a>` : ""}
@@ -150,6 +162,7 @@ async function title(id, again, known) {
         ${left.length ? '<p class="dim hint">Hold a check mark to mark every chapter up to there as read.</p>' : ""}`
       : `<div class="empty"><p>${esc(src || "This source")} has no English chapters of this title to read here.</p><a class="main" href="#/search/${encodeURIComponent(t.name)}">Search every source</a></div>`}`}</article>`;
   if (top) scrollTo(0, top);
+  const same = first && $$(".chapters button").find(b => b.dataset.key === first.dataset.key); if (same) scrollBy(0, y(same) - was);
   const act = (path, body, change) => {
     const now = structuredClone(t); change(now); made++; saving++;
     title(id, false, now);
@@ -159,17 +172,18 @@ async function title(id, again, known) {
   const mark = (keys, done) => act("mark", { keys, done }, v => v.chapters.forEach(c => { if (keys.includes(c.key)) { c.done = done; if (!done) c.page = 0; } }));
   $$("[data-shelf]").forEach(b => b.onclick = () => act("shelf", { shelf: b.dataset.shelf }, v => { v.shelf = b.dataset.shelf; if (v.shelf === "completed") v.chapters.forEach(c => c.done = true); }));
   // The chapter list is older than an hour: it is on the page already, and new chapters come in when the source answers.
-  if (t.old) api(`title/${id}?again`).then(v => {
-    const same = x => JSON.stringify({ ...x, checked: 0, old: false });
-    if (my !== run || same(v) === same(t)) return;
+  if (t.old && asked !== my) { asked = my; api(`title/${id}?again`).then(async v => {
+    await lifted();
+    const plain = x => JSON.stringify({ ...x, checked: 0, old: false });
+    if (my !== run || plain(v) === plain(t)) return;
     if (made === n) title(id, false, saved = v); else if (!saving) title(id).catch(tell);
-  }).catch(() => {});
+  }).catch(() => {}); }
   const d = $(".descr"), db = $("#desc"); if (d) { db.hidden = d.scrollHeight <= d.clientHeight; db.onclick = d.onclick = () => { if (db.hidden || String(getSelection())) return; const on = d.classList.toggle("open"); db.setAttribute("aria-expanded", on); db.textContent = on ? "Show less" : "Read more"; }; }
   if ($("#order")) $("#order").onclick = () => { newest = !newest; localStorage.setItem("or-newest", newest ? "1" : "0"); title(id); };
   if ($("#again")) $("#again").onclick = e => { e.target.textContent = "Checking"; title(id, true).catch(tell); };
   $$(".chapters button").forEach(b => {
     const k = b.dataset.key, done = b.getAttribute("aria-pressed") === "true"; let timer, held = false;
-    b.onpointerdown = () => { held = false; timer = setTimeout(() => { held = true; mark(ch.slice(0, ch.findIndex(c => c.key === k) + 1).map(c => c.key), true); }, 550); };
+    b.onpointerdown = () => { held = false; timer = setTimeout(() => { if (!b.isConnected) return; held = true; mark(ch.slice(0, ch.findIndex(c => c.key === k) + 1).map(c => c.key), true); }, 550); };
     b.onpointerup = b.onpointerleave = b.onpointercancel = () => clearTimeout(timer);
     b.oncontextmenu = e => e.preventDefault();
     b.onclick = () => held || mark([k], !done);

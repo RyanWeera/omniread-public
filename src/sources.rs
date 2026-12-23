@@ -349,7 +349,7 @@ pub fn image(at: &str) -> Res<(Vec<u8>, &'static str)> {
             zip_of(p)?.by_name(n).map_err(|e| e.to_string())?.take(MAX).read_to_end(&mut b).map_err(|e| e.to_string())?;
             b
         }
-    } else { bytes(at, MAX).inspect_err(|_| if at.contains("/data/") { md_report(at, false, 0, t) })? };
+    } else { bytes(at, MAX).inspect_err(|_| if at.contains("mangadex.network/") { md_report(at, false, 0, t) })? };
     if at.contains("mangadex.network/") { md_report(at, true, b.len(), t); }
     // The type comes from the data itself, so nothing that is not a picture reaches the page.
     let kind = match &b[..] {
