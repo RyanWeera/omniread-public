@@ -8,7 +8,7 @@ mod text;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use sources::Pages;
-use std::{collections::{BTreeMap, HashMap, HashSet}, env, fs, hash::{DefaultHasher, Hash, Hasher}, io::Read, path::Path, process, sync::{Arc, LazyLock, Mutex, MutexGuard}, thread, time::{Duration, Instant}};
+use std::{collections::{BTreeMap, HashMap, HashSet}, env, fs, hash::{DefaultHasher, Hash, Hasher}, io::Read, path::Path, process, sync::{mpsc::{sync_channel, Receiver, SyncSender}, Arc, LazyLock, Mutex, MutexGuard}, thread, time::{Duration, Instant}};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 const MAX_BODY: u64 = 64 << 20; // a Paperback backup can be large
@@ -25,6 +25,8 @@ static DB: LazyLock<Mutex<Connection>> = LazyLock::new(|| {
 type CoverList = BTreeMap<(i64, String), (Vec<u8>, &'static str)>;
 type PageList = HashMap<(i64, String), (Instant, Arc<Vec<String>>)>;
 static PAGES: LazyLock<Mutex<PageList>> = LazyLock::new(Default::default);
+/// Orders for `watch()`. Size 0: an order gets through only while `watch()` waits for one, so none is lost and none piles up.
+static ORDER: LazyLock<(SyncSender<()>, Mutex<Receiver<()>>)> = LazyLock::new(|| { let (s, r) = sync_channel(0); (s, Mutex::new(r)) });
 
 // Never held during a call to a source. A panic in one request must not lock everybody out.
 fn lib() -> MutexGuard<'static, Connection> { DB.lock().unwrap_or_else(|e| e.into_inner()) }
@@ -200,6 +202,22 @@ fn owner(want: &str, got: &str) -> Result<(), Reply> {
     Err(err(403, "Wrong extension password. The owner sets EXTENSION_PASSWORD in the app's settings"))
 }
 
+/// Is this the key in `automation.key`? No file or an empty file = nobody has it. Compares in fixed time.
+fn has_key(dir: &Path, got: &str) -> bool {
+    let want = fs::read_to_string(dir.join("automation.key")).unwrap_or_default();
+    let want = want.trim();
+    !want.is_empty() && want.len() == got.len() && want.bytes().zip(got.bytes()).fold(0, |d, (a, b)| std::hint::black_box(d | (a ^ b))) == 0
+}
+
+fn order(to: &SyncSender<()>) -> Reply { (200, if to.try_send(()).is_ok() { json!({ "started": true }) } else { json!({ "busy": true }) }) }
+
+/// n8n starts the look for new chapters here.
+fn auto_check(req: &Request) -> Reply {
+    let got = req.headers().iter().find(|h| h.field.equiv("X-Automation-Key")).map_or("", |h| h.value.as_str());
+    if !has_key(&sources::data_dir(), got) { return err(403, "Wrong automation key"); }
+    if *req.method() == Method::Post { order(&ORDER.0) } else { err(405, "Not allowed") }
+}
+
 fn api(req: &mut Request, path: &str, q: &HashMap<String, String>) -> Reply {
     let post = *req.method() == Method::Post;
     if post && path == "/api/upload" { return upload(req, q); }
@@ -278,7 +296,8 @@ fn answer(mut req: Request) {
     if !path.starts_with("/api/") { return site(req, path); }
     // A page of another site cannot add this header, so it cannot change a library.
     let safe = *req.method() == Method::Get || req.headers().iter().any(|h| h.field.equiv("X-Omniread"));
-    let r = if !safe { err(403, "Not from this page") } else if !matches!(req.method(), Method::Get | Method::Post) { err(405, "Not allowed") } else {
+    // n8n is not a page: its key takes the place of that header, for this path only.
+    let r = if path == "/api/auto/check" { auto_check(&req) } else if !safe { err(403, "Not from this page") } else if !matches!(req.method(), Method::Get | Method::Post) { err(405, "Not allowed") } else {
         let p: Vec<&str> = path.split('/').collect();
         if let ["", "api", "title", id, what @ ("cover" | "page")] = p[..] {
             let id = id.parse().unwrap_or(-1);
@@ -355,28 +374,32 @@ fn lacking(tried: &HashMap<i64, (usize, Instant)>, n: usize) -> rusqlite::Result
     Ok(l.into_iter().find(|t: &(i64, String, String, String, i64)| tried.get(&t.0).is_none_or(|(m, at)| *m != n || at.elapsed() > Duration::from_secs(86400))))
 }
 
-/// Looks for new chapters of every title on a shelf, one title at a time, and then for better sources.
+/// Waits for an order, then does all the work that is due. Nothing runs without an order.
 fn watch() {
     let mut tried = HashMap::new();
+    let orders = ORDER.1.lock().unwrap();
+    while orders.recv().is_ok() {
+        if let Err(e) = round(&mut tried) { eprintln!("library: {e}"); }
+    }
+}
+
+/// Looks for new chapters of every title on a shelf, one title at a time, and then for better sources.
+/// A library error ends the round: the same title would come back at once.
+fn round(tried: &mut HashMap<i64, (usize, Instant)>) -> rusqlite::Result<()> {
     loop {
         let next: Option<(i64, String, String, String)> = lib().query_row(
-            db::DUE, params![db::now(), RECHECK], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional().unwrap_or(None);
-        let Some((id, src, sid, name)) = next else {
+            db::DUE, params![db::now(), RECHECK], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?;
+        if let Some((id, src, sid, name)) = next {
+            // Written first: a title that fails is not tried again and again, but in one hour.
+            lib().execute("UPDATE title SET checked=? WHERE id=?", params![db::now() - RECHECK + 3600, id])?;
+            if let Err(e) = refresh(id, &src, &sid) { eprintln!("check {name}: {e}"); }
+            lib().execute(db::OLD, [db::now() - 30 * 86400])?;
+        } else {
             let all = sources::all();
-            match lacking(&tried, all.len()) {
-                Ok(Some((id, src, sid, name, have))) => {
-                    tried.insert(id, (all.len(), Instant::now()));
-                    if let Err(e) = find_source(id, &src, &sid, &name, have, &all) { eprintln!("find {name}: {e}"); }
-                    thread::sleep(Duration::from_secs(1));
-                }
-                r => { if let Err(e) = r { eprintln!("library: {e}"); } thread::sleep(Duration::from_secs(20)) }
-            }
-            continue;
-        };
-        // Written first: a title that fails is not tried again and again, but in one hour.
-        let _ = lib().execute("UPDATE title SET checked=? WHERE id=?", params![db::now() - RECHECK + 3600, id]);
-        if let Err(e) = refresh(id, &src, &sid) { eprintln!("check {name}: {e}"); }
-        let _ = lib().execute(db::OLD, [db::now() - 30 * 86400]);
+            let Some((id, src, sid, name, have)) = lacking(tried, all.len())? else { return Ok(()) };
+            tried.insert(id, (all.len(), Instant::now()));
+            if let Err(e) = find_source(id, &src, &sid, &name, have, &all) { eprintln!("find {name}: {e}"); }
+        }
         thread::sleep(Duration::from_secs(1));
     }
 }
@@ -403,6 +426,29 @@ mod tests {
         assert!(super::owner("", "").is_err());
         assert!(super::owner("right", "wrong").is_err());
         assert!(super::owner("right", "right").is_ok());
+    }
+    #[test]
+    fn automation_needs_the_key() {
+        let d = std::env::temp_dir().join(format!("omniread-key-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let put = |s: &str| std::fs::write(d.join("automation.key"), s).unwrap();
+        assert!(!super::has_key(&d, "") && !super::has_key(&d, "right"));
+        put(" \n");
+        assert!(!super::has_key(&d, "") && !super::has_key(&d, " \n"));
+        put("right\n");
+        assert!(super::has_key(&d, "right"));
+        for k in ["", "wrong", "righ", "right2"] { assert!(!super::has_key(&d, k), "{k}"); }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+    #[test]
+    fn an_order_is_taken_once() {
+        let (s, r) = std::sync::mpsc::sync_channel(0);
+        let (started, busy) = (serde_json::json!({ "started": true }), serde_json::json!({ "busy": true }));
+        assert_eq!(super::order(&s).1, busy); // nobody waits for one
+        let t = std::thread::spawn(move || { r.recv().unwrap(); r });
+        while super::order(&s).1 != started { std::thread::yield_now(); }
+        assert_eq!(super::order(&s).1, busy); // the round runs
+        assert!(t.join().unwrap().try_recv().is_err()); // and no second order waits
     }
     #[test]
     fn upload_names_stay_in_the_folder() {
