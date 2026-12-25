@@ -3,10 +3,10 @@ data/
 books/
 saved/
 .env
+.env.*
+!.env.example
 *.db
 *.sqlite*
 *.log
-graft/
-.env.*
 *.key
 *.pem
