@@ -4,7 +4,7 @@ use crate::sources::{Chap, Found, Res, WEB};
 use serde_json::{json, Value};
 use std::env;
 
-fn base() -> Res<String> { env::var("SUWAYOMI_URL").map_err(|_| "The extension server is not set up".into()) }
+fn base() -> Res<String> { env::var("SUWAYOMI_URL").ok().filter(|u| !u.trim().is_empty()).ok_or_else(|| "The extension server is not set up".into()) }
 
 fn ask(query: &str, vars: Value) -> Res<Value> {
     let mut r = WEB.post(format!("{}/api/graphql", base()?)).header("Content-Type", "application/json").send(json!({ "query": query, "variables": vars }).to_string())

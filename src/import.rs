@@ -8,6 +8,8 @@ const UNPACKED: u64 = 128 << 20; // all tables together: a zip can hold far more
 const TITLES: usize = 5000;
 const APPLE: f64 = 978_307_200.0; // Paperback counts seconds from 2001
 
+type Marks = HashMap<u64, (f64, bool, i64, i64)>; // chapter number -> number, done, page, pages
+
 pub fn read(raw: &[u8]) -> Result<Vec<Import>, String> {
     if raw.starts_with(b"PK") { return backup(raw); }
     let s = std::str::from_utf8(raw).map_err(|_| "This is not a Paperback backup")?;
@@ -24,7 +26,7 @@ fn list(s: &str) -> Result<Vec<Import>, String> {
     let mut shelf = "reading";
     let mut out = vec![];
     for l in s.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        match l { "#watchlist" => { shelf = "watchlist"; continue } "#completed" => { shelf = "completed"; continue } "#reading" => continue, _ => {} }
+        match l { "#watchlist" => { shelf = "watchlist"; continue } "#completed" => { shelf = "completed"; continue } "#reading" => { shelf = "reading"; continue } _ => {} }
         let (name, upto) = match l.rsplit_once('|') {
             Some((n, c)) => (n.trim(), Some(c.trim().parse::<f64>().ok().filter(|c| c.is_finite()).ok_or(format!("\"{}\" is not a chapter number ({n})", c.trim()))?)),
             None => (l, None),
@@ -64,7 +66,7 @@ fn backup(raw: &[u8]) -> Result<Vec<Import>, String> {
     let tabs = table(&mut z, left, "librarytab")?;
 
     // source manga id -> what was read there
-    let mut read: HashMap<&str, HashMap<u64, (f64, bool, i64, i64)>> = HashMap::new();
+    let mut read: HashMap<&str, Marks> = HashMap::new();
     for m in marks.values() {
         let Some(c) = m["chapter"]["id"].as_str().and_then(|id| chaps.get(id)) else { continue };
         let (Some(num), Some(src)) = (c["chapNum"].as_f64().or_else(|| c["chapNum"].as_str()?.parse().ok()), c["sourceManga"]["id"].as_str()) else { continue };
@@ -139,6 +141,8 @@ mod tests {
     fn typed_list_and_wrong_files() {
         let l = read(b"#watchlist\nA\n\nB | 10.5\n").unwrap();
         assert_eq!((l[0].shelf, l[0].upto, l[1].name.as_str(), l[1].upto), ("watchlist", None, "B", Some(10.5)));
+        let l = read(b"#watchlist\nAlpha\n#reading\nBeta\n").unwrap();
+        assert_eq!((l[0].shelf, l[1].shelf), ("watchlist", "reading"));
         assert!(read(b"#reading\nA | ten").is_err());
         assert!(read(b"[INFO] [x] [AppDelegate:y] z").err().unwrap().contains("log"));
     }

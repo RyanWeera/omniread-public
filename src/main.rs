@@ -20,6 +20,7 @@ const HOSTS: &str = "localhost,127.0.0.1";
 const RECHECK: i64 = 4 * 3600; // seconds between looks for new chapters
 
 type Reply = (u16, Value);
+type Lacking = (i64, String, String, String, i64); // id, source, sid, name, chapters
 static DB: LazyLock<Mutex<Connection>> = LazyLock::new(|| {
     let d = sources::data_dir();
     let c = fs::create_dir_all(&d).map_err(|e| e.to_string()).and_then(|_| db::open(&d.join("omniread.db").to_string_lossy()).map_err(|e| e.to_string()));
@@ -45,7 +46,7 @@ fn done() -> Reply { (200, json!({ "ok": true })) }
 fn max_upload() -> u64 { env::var("MAX_UPLOAD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(256).saturating_mul(1 << 20) }
 
 /// There is no sign-in, so every request comes through here first. `hosts`: the names of this server. Another name is a
-/// web site that points its own name at this address (DNS rebinding). A change must come from our own page, or from a
+/// web site that points its own name at this address (DNS rebinding). Another site cannot ask /api/ at all. A change must come from our own page, or from a
 /// program such as n8n, which sends no Origin.
 fn refuse(req: &Request, hosts: &str) -> Option<Reply> {
     let get = |k: &'static str| req.headers().iter().find(|h| h.field.equiv(k)).map(|h| h.value.as_str().to_ascii_lowercase());
@@ -54,6 +55,8 @@ fn refuse(req: &Request, hosts: &str) -> Option<Reply> {
     if name.is_empty() || !hosts.split(',').any(|h| h.trim().eq_ignore_ascii_case(name)) { return Some(err(403, "This server does not answer to that name. Add it to ALLOWED_HOSTS")); }
     let ours = get("Sec-Fetch-Site").is_none_or(|s| s == "same-origin" || s == "none")
         && get("Origin").is_none_or(|o| o.split_once("://").is_some_and(|(_, h)| h == host));
+    // A picture tag of another site starts a question to a source too. Its link to the page itself still works.
+    if req.url().starts_with("/api/") && get("Sec-Fetch-Site").is_some_and(|s| s == "cross-site") { return Some(err(403, "Not from this page")); }
     (!ours && !matches!(req.method(), Method::Get | Method::Head)).then(|| err(403, "Not from this page"))
 }
 
@@ -420,7 +423,7 @@ fn find_source(id: i64, src: &str, sid: &str, name: &str, have: i64, all: &[Valu
 }
 
 /// The next title that has no source, or whose source has far fewer chapters than there are.
-fn lacking(tried: &HashMap<i64, (usize, Instant)>, n: usize) -> rusqlite::Result<Option<(i64, String, String, String, i64)>> {
+fn lacking(tried: &HashMap<i64, (usize, Instant)>, n: usize) -> rusqlite::Result<Option<Lacking>> {
     let c = lib();
     let mut q = c.prepare("SELECT id, source, sid, name, have FROM (SELECT t.id, t.source, t.sid, t.name, e.shelf, (SELECT count(*) FROM chapter WHERE title=t.id) have,
           max(coalesce((SELECT max(num) FROM chapter WHERE title=t.id), 0), coalesce(iif(e.upto<1e9, e.upto, 0), 0),
@@ -428,7 +431,7 @@ fn lacking(tried: &HashMap<i64, (usize, Instant)>, n: usize) -> rusqlite::Result
         FROM entry e JOIN title t ON t.id=e.title WHERE t.source NOT IN ('pg','my')) WHERE have=0 OR (have<0.6*known AND shelf<>'completed')")?;
     let l = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     // Again after a day, or when a source was added.
-    Ok(l.into_iter().find(|t: &(i64, String, String, String, i64)| tried.get(&t.0).is_none_or(|(m, at)| *m != n || at.elapsed() > Duration::from_secs(86400))))
+    Ok(l.into_iter().find(|t: &Lacking| tried.get(&t.0).is_none_or(|(m, at)| *m != n || at.elapsed() > Duration::from_secs(86400))))
 }
 
 /// Waits for an order, then does all the work that is due. Nothing runs without an order.
@@ -503,6 +506,18 @@ mod tests {
         }
         for s in ["cross-site", "same-site"] { assert!(!ok(Method::Post, &[("Sec-Fetch-Site", s)]), "{s}"); }
         assert!(ok(Method::Get, &[("Sec-Fetch-Site", "cross-site")])); // a link to the app
+    }
+    #[test]
+    fn another_site_cannot_ask_the_api() {
+        let ok = |path: &str, h: &[(&str, &str)]| {
+            let r = h.iter().fold(TestRequest::new().with_path(path).with_header(super::header("Host", "localhost")), |r, (k, v)| r.with_header(super::header(k, v)));
+            super::refuse(&r.into(), super::HOSTS).is_none()
+        };
+        for p in ["/api/search?q=a", "/api/title/1/cover"] {
+            assert!(!ok(p, &[("Sec-Fetch-Site", "cross-site")]), "{p}");
+            assert!(ok(p, &[("Sec-Fetch-Site", "same-origin")]) && ok(p, &[]), "{p}"); // our page, n8n
+        }
+        assert!(ok("/", &[("Sec-Fetch-Site", "cross-site")])); // a link to the app
     }
     #[test]
     fn listens_on_this_computer_only() {
