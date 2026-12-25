@@ -26,6 +26,10 @@ pub fn open(path: &str) -> Result<Connection> {
           touched INTEGER NOT NULL, fresh INTEGER NOT NULL DEFAULT 0, upto REAL);
         CREATE TABLE IF NOT EXISTS progress(title INTEGER NOT NULL REFERENCES title(id), key TEXT NOT NULL,
           page INTEGER NOT NULL, pages INTEGER NOT NULL, done INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(title, key));
+        CREATE TABLE IF NOT EXISTS saved(id INTEGER PRIMARY KEY AUTOINCREMENT, title INTEGER NOT NULL REFERENCES title(id), key TEXT NOT NULL,
+          state TEXT NOT NULL, error TEXT NOT NULL DEFAULT '', file TEXT NOT NULL DEFAULT '', bytes INTEGER NOT NULL DEFAULT 0, UNIQUE(title, key));
+        CREATE TABLE IF NOT EXISTS art(title INTEGER PRIMARY KEY REFERENCES title(id) ON DELETE CASCADE, cover TEXT NOT NULL,
+          url TEXT NOT NULL, at INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS chapter_ord ON chapter(title, ord);
         CREATE INDEX IF NOT EXISTS title_checked ON title(checked);
         CREATE INDEX IF NOT EXISTS title_seen ON title(seen);
@@ -61,12 +65,19 @@ pub fn set_chapters(c: &mut Connection, id: i64, list: &[Chap]) -> Result<()> {
     t.execute("UPDATE title SET checked=? WHERE id=?", params![now(), id])?;
     // An empty answer for a title that had chapters is a source problem, not news.
     if !list.is_empty() {
+        // A saved chapter stays in the list when the source drops it.
+        let kept: Vec<Chap> = t.prepare("SELECT c.sid, c.num, c.name, c.grp, c.at FROM chapter c JOIN saved s ON s.title=c.title AND s.key=c.key WHERE c.title=? AND s.state='done' ORDER BY c.ord")?
+            .query_map([id], |r| Ok(Chap { sid: r.get(0)?, num: r.get(1)?, name: r.get(2)?, grp: r.get(3)?, at: r.get(4)? }))?.collect::<Result<_>>()?;
         t.execute("DELETE FROM chapter WHERE title=?", [id])?;
         let mut q = t.prepare("INSERT OR IGNORE INTO chapter(title,key,sid,num,name,grp,at,ord) VALUES(?,?,?,?,?,?,?,?)")?;
         for (i, ch) in list.iter().enumerate() {
             q.execute(params![id, ch.key(), ch.sid, ch.num, ch.name, ch.grp, ch.at, i as i64])?;
         }
         drop(q);
+        for ch in kept {
+            t.execute("INSERT OR IGNORE INTO chapter(title,key,sid,num,name,grp,at,ord) VALUES(?1,?2,?3,?4,?5,?6,?7,coalesce((SELECT max(ord) FROM chapter WHERE title=?1 AND num<?4), -1))",
+                params![id, ch.key(), ch.sid, ch.num, ch.name, ch.grp, ch.at])?;
+        }
         t.execute(
             "INSERT INTO progress(title,key,page,pages,done,at) SELECT e.title, c.key, 0, 0, 1, e.touched
              FROM entry e JOIN chapter c ON c.title=e.title WHERE e.title=?1 AND e.upto IS NOT NULL AND coalesce(c.num,0)<=e.upto
@@ -192,6 +203,10 @@ pub fn link(c: &mut Connection, from: i64, to: i64) -> Result<()> {
     t.execute("INSERT INTO entry(title,shelf,touched,upto) SELECT ?2,shelf,touched,
           CASE WHEN upto IS NULL AND shelf='completed' THEN coalesce((SELECT max(CAST(key AS REAL)) FROM progress WHERE title=?1 AND done), 1e9) ELSE upto END
         FROM entry WHERE title=?1 ON CONFLICT DO UPDATE SET upto=coalesce(max(upto,excluded.upto),upto,excluded.upto)", params![from, to])?;
+    // Saved chapters go with the title, and so do their places in the list: the new source may not have them.
+    t.execute("INSERT OR IGNORE INTO chapter(title,key,sid,num,name,grp,at,ord) SELECT ?2,key,sid,num,name,grp,at,ord FROM chapter
+        WHERE title=?1 AND key IN (SELECT key FROM saved WHERE title=?1 AND state='done')", params![from, to])?;
+    t.execute("UPDATE OR IGNORE saved SET title=?2 WHERE title=?1", params![from, to])?;
     t.execute("DELETE FROM progress WHERE title=?", [from])?;
     t.execute("DELETE FROM entry WHERE title=?", [from])?;
     t.commit()
@@ -235,7 +250,7 @@ const CHAPTERS: &str = "SELECT c.key,c.num,c.name,c.grp,c.at,coalesce(p.done,0),
 pub const DUE: &str = "SELECT id, source, sid, name FROM title t WHERE source<>'none' AND EXISTS(SELECT 1 FROM entry WHERE title=t.id)
     AND checked < CASE source WHEN 'pg' THEN 1 ELSE ?1-?2 END ORDER BY checked LIMIT 1";
 /// Titles that were only looked at in search results do not stay.
-pub const OLD: &str = "DELETE FROM title WHERE seen<? AND id NOT IN (SELECT title FROM entry) AND id NOT IN (SELECT title FROM progress)";
+pub const OLD: &str = "DELETE FROM title WHERE seen<? AND id NOT IN (SELECT title FROM entry) AND id NOT IN (SELECT title FROM progress) AND id NOT IN (SELECT title FROM saved)";
 
 pub fn chapters(c: &Connection, id: i64) -> Result<Vec<Value>> {
     c.prepare(CHAPTERS)?
@@ -406,6 +421,25 @@ mod tests {
         let b: i64 = c.query_row("SELECT id FROM title WHERE sid='b'", [], |r| r.get(0)).unwrap();
         set_chapters(&mut c, b, &[ch(1.0), ch(2.0)]).unwrap();
         assert_eq!(on(&c, b).0, "reading");
+    }
+
+    #[test]
+    fn a_saved_chapter_outlives_its_source() {
+        let (mut c, id) = setup();
+        let keys = |c: &Connection, id| chapters(c, id).unwrap().iter().map(|x| x["key"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        set_chapters(&mut c, id, &[ch(1.0), ch(2.0), ch(3.0)]).unwrap();
+        c.execute("INSERT INTO saved(title,key,state,file) VALUES(?1,'2','done','a.cbz'), (?1,'3','wait','')", [id]).unwrap();
+        // The source drops 2, which is saved, and 3, which only waits.
+        set_chapters(&mut c, id, &[ch(1.0), ch(4.0)]).unwrap();
+        assert_eq!(keys(&c, id), ["1", "2", "4"]);
+        // The title moves to a source that does not have it.
+        let to = upsert(&c, "sw:1", &Found { sid: "b".into(), name: "A".into(), ..Default::default() }).unwrap();
+        link(&mut c, id, to).unwrap();
+        set_chapters(&mut c, to, &[ch(1.0), ch(5.0)]).unwrap();
+        assert_eq!(keys(&c, to), ["1", "2", "5"]);
+        // Search results that nobody opened go after a month, but not a title with saved chapters.
+        c.execute(OLD, [now() + 9]).unwrap();
+        assert!(title(&c, to).unwrap().is_some() && title(&c, id).unwrap().is_none());
     }
 
     #[test]

@@ -34,6 +34,9 @@ services:
             ADDR: 0.0.0.0:8080
             DATA_DIR: /data
             BOOKS_DIR: /books
+            SAVED_DIR: /saved
+            # All saved chapters together may use this much of the hard drive.
+            SAVE_LIMIT_GB: "200"
             SUWAYOMI_URL: http://omniread-sources:4567
             # Needed to add or change extensions. Set it in the app's settings on the server, never here. Empty = nobody can.
             EXTENSION_PASSWORD: ""
@@ -51,6 +54,9 @@ services:
             - type: bind
               source: /srv/appdata/omniread/books
               target: /books
+            - type: bind
+              source: /srv/omniread-saved
+              target: /saved
     # Runs the site extensions. No open port.
     omniread-sources:
         container_name: omniread-sources

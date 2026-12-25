@@ -5,7 +5,7 @@ pub type Section = (String, String); // heading, HTML
 const KEEP: [&str; 22] = ["p", "br", "hr", "em", "i", "b", "strong", "u", "s", "sub", "sup", "small", "blockquote", "ul", "ol", "li", "h1", "h2", "h3", "h4", "pre", "div"];
 const DROP: [&str; 10] = ["head", "script", "style", "svg", "math", "iframe", "object", "template", "noscript", "textarea"];
 
-fn esc(s: &str) -> String {
+pub fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 

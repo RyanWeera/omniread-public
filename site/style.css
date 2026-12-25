@@ -61,10 +61,12 @@ progress { display: block; width: min(260px, 100%); height: 4px; margin-top: 14p
 .shelfpick button { border: 0; background: none; padding: 8px 14px; min-height: 44px; font-weight: 600; } .shelfpick [aria-pressed=true] { background: var(--fg); color: #1a1715; }
 .descr { margin: 18px var(--gap); max-width: 72ch; white-space: pre-line; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; cursor: pointer; } .descr.open { display: block; } .descr:has(+ #desc:not([hidden])) { margin-bottom: 0; }
 .warn { margin: 16px var(--gap); padding: 12px 16px; border-radius: 8px; background: #3a2a12; }
-.chaph { display: flex; align-items: center; gap: 18px; padding: 8px var(--gap) 0; } .chaph h2 { flex: 1; } .chaph small { font-family: system-ui, sans-serif; font-weight: 400; margin-left: 10px; white-space: nowrap; } #desc { margin-left: var(--gap); }
+.chaph { display: flex; flex-wrap: wrap; align-items: center; gap: 0 18px; padding: 8px var(--gap) 0; } .chaph h2 { flex: 1; } .chaph small { font-family: system-ui, sans-serif; font-weight: 400; margin-left: 10px; white-space: nowrap; } #desc { margin-left: var(--gap); }
 .chapters { list-style: none; margin: 8px var(--gap); padding: 0; } .chapters li { display: flex; border-top: 1px solid var(--line); content-visibility: auto; contain-intrinsic-size: auto 62px; }
 .chapters a { flex: 1; min-width: 0; padding: 10px 0; } .chapters b { display: block; font-weight: 600; } .chapters small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .chapters .done b { color: var(--dim); font-weight: 400; }
 .chapters button { flex: none; width: 48px; border: 0; background: none; color: #ffffff66; touch-action: manipulation; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; } .chapters svg { width: 24px; vertical-align: middle; pointer-events: none; } .chapters .done button { color: var(--ink-text); }
+.chapters small { min-height: 1.5em; } .chapters i { font-style: normal; color: var(--fg); }
+.chapters button[data-save] { color: #ffffff66; } .chapters button[data-state=done] { color: var(--fg); } .chapters button[data-state=fail] { width: auto; padding: 0 8px; font-weight: 600; color: var(--fg); } .chapters li:has([data-state=fail]) small { white-space: normal; }
 .hint { padding: 0 var(--gap); font-size: 14px; }
 .find { display: flex; gap: 10px; margin-top: 14px; max-width: 640px; } .find input { flex: 1; }
 
@@ -87,7 +89,7 @@ body.reading:has(.text) { background: #131110; color: #ddd5ca; } body.reading.pa
 .after { padding: 60px 24px; text-align: center; font-family: system-ui, sans-serif; font-size: 16px; } .after p { color: var(--dim); margin-bottom: 14px; } .after h2 { margin: 0 0 18px; } .after .main { max-width: 100%; } .broken { display: flex; margin: 30vh auto; }
 
 @media (max-width: 560px) { .title > header { display: grid; grid-template: auto auto auto 1fr / 112px 1fr; gap: 0 18px; align-items: start; } .title header .cover { grid-row: 1 / 5; } .info { display: contents; } .info > * { position: relative; grid-column: 2; justify-self: start; } .info h1 { font-size: 24px; }
-  .info > .main, .info > .quiet { grid-area: 5 / 1 / 6 / 3; width: 100%; margin-top: 18px; } .info > .shelfpick { grid-area: 6 / 1 / 7 / 3; width: 100%; margin-top: 12px; } .chaph small { display: block; margin: 4px 0 0; } .shelfpick button { flex: 1; padding: 8px 6px; } .info > .link { grid-area: 7 / 1 / 8 / 3; } .rbar button { padding: 6px 10px; } }
+  .info > .main, .info > .quiet { grid-area: 5 / 1 / 6 / 3; width: 100%; margin-top: 18px; } .info > .shelfpick { grid-area: 6 / 1 / 7 / 3; width: 100%; margin-top: 12px; } .chaph h2 { flex: 1 0 100%; } .shelfpick button { flex: 1; padding: 8px 6px; } .info > .link { grid-area: 7 / 1 / 8 / 3; } .rbar button { padding: 6px 10px; } }
 @media (min-width: 900px) {
   nav { inset: 0 0 auto; border: 0; border-bottom: 1px solid var(--line); padding: 0 var(--gap); gap: 28px; } nav a { flex: none; display: flex; align-items: center; font-size: 15px; } nav a svg { display: none; } nav a[aria-current] { box-shadow: inset 0 -2px var(--ink); }
   nav .brand { display: flex; gap: 10px; margin-right: 12px; color: var(--fg); font: 600 19px var(--book); } nav .brand img { width: 28px; }

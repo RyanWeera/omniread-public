@@ -1,6 +1,8 @@
 // omniread: a library and reader for manga, comics, webtoons and stories. It has one reader and no sign-in.
+mod covers;
 mod db;
 mod import;
+mod save;
 mod sources;
 mod suwayomi;
 mod text;
@@ -22,8 +24,10 @@ static DB: LazyLock<Mutex<Connection>> = LazyLock::new(|| {
     let c = fs::create_dir_all(&d).map_err(|e| e.to_string()).and_then(|_| db::open(&d.join("omniread.db").to_string_lossy()).map_err(|e| e.to_string()));
     Mutex::new(c.unwrap_or_else(|e| { eprintln!("cannot open the library in {}: {e}", d.display()); process::exit(1) }))
 });
-type CoverList = BTreeMap<(i64, String), (Vec<u8>, &'static str)>;
-type PageList = HashMap<(i64, String), (Instant, Arc<Vec<String>>)>;
+type Picture = (Vec<u8>, &'static str);
+type CoverList = BTreeMap<(i64, String), Picture>;
+type PageSlot = Arc<Mutex<Option<(Instant, Result<Arc<Vec<String>>, Reply>)>>>;
+type PageList = HashMap<(i64, String), PageSlot>;
 static PAGES: LazyLock<Mutex<PageList>> = LazyLock::new(Default::default);
 /// Orders for `watch()`. Size 0: an order gets through only while `watch()` waits for one, so none is lost and none piles up.
 static ORDER: LazyLock<(SyncSender<()>, Mutex<Receiver<()>>)> = LazyLock::new(|| { let (s, r) = sync_channel(0); (s, Mutex::new(r)) });
@@ -66,6 +70,7 @@ fn title_view(id: i64, again: bool) -> Reply {
         t["fresh"] = json!(e.is_some_and(|x| x.1));
         t["warn"] = warn;
         t["old"] = json!(old && !wait);
+        t["saves"] = save::view(&c, id, src)?;
         Ok(t)
     };
     view().map_or_else(oops, |v| (200, v))
@@ -80,24 +85,33 @@ fn chapter_sid(id: i64, key: &str) -> Result<String, Reply> {
         .ok_or_else(|| err(404, "This chapter is not there any more. Go back and open the title again"))
 }
 
+/// A saved chapter comes from its file, and only the others from the source.
 fn load_pages(id: i64, key: &str) -> Result<Pages, Reply> {
+    if let Some(l) = save::pages(id, key) { return Ok(Pages::Images(l)); }
     let t = lib_title(id)?;
     let ch = chapter_sid(id, key)?;
     sources::pages(t["source"].as_str().unwrap_or(""), t["sid"].as_str().unwrap_or(""), &ch).map_err(source_err)
 }
 
-fn image_list(id: i64, key: &str, again: bool) -> Result<Arc<Vec<String>>, Reply> {
-    let k = (id, key.to_string());
-    if !again {
-        // MangaDex page addresses work for 15 minutes.
-        if let Some((_, l)) = PAGES.lock().unwrap().get(&k).filter(|(t, _)| t.elapsed() < Duration::from_secs(600)) { return Ok(l.clone()); }
-    }
-    let Pages::Images(l) = load_pages(id, key)? else { return Err(err(404, "This chapter is text")) };
-    let l = Arc::new(l);
+fn page_slot(id: i64, key: &str) -> PageSlot {
     let mut p = PAGES.lock().unwrap();
-    p.retain(|_, (t, _)| t.elapsed() < Duration::from_secs(600));
-    p.insert(k, (Instant::now(), l.clone()));
-    Ok(l)
+    p.retain(|_, s| s.try_lock().map_or(true, |s| s.as_ref().is_some_and(|(t, _)| t.elapsed() < Duration::from_secs(600))));
+    p.entry((id, key.to_string())).or_default().clone()
+}
+/// The chapter was saved or removed: its pages come from another place now.
+fn forget_pages(id: i64, key: &str) { PAGES.lock().unwrap().remove(&(id, key.to_string())); }
+
+/// The reader asks for many pages at one time. The first one gets the list, the others wait for it.
+fn image_list(id: i64, key: &str, again: bool) -> Result<Arc<Vec<String>>, Reply> {
+    let slot = page_slot(id, key);
+    let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((t, l)) = &*s {
+        // MangaDex page addresses work for 15 minutes. A list of a moment ago is new enough for "again", and an error stands for a moment.
+        if t.elapsed() < Duration::from_secs(if l.is_err() { 3 } else if again { 30 } else { 600 }) { return l.clone(); }
+    }
+    let l = load_pages(id, key).and_then(|p| if let Pages::Images(l) = p { Ok(Arc::new(l)) } else { Err(err(404, "This chapter is text")) });
+    *s = Some((Instant::now(), l.clone()));
+    l
 }
 
 fn page_image(id: i64, key: &str, n: usize) -> Result<(Vec<u8>, &'static str), Reply> {
@@ -106,20 +120,34 @@ fn page_image(id: i64, key: &str, n: usize) -> Result<(Vec<u8>, &'static str), R
 }
 
 /// Covers from a source stay in memory (at most 64 MB), so a full shelf does not ask the source again for every device.
-fn cover(id: i64) -> Result<(Vec<u8>, &'static str), Reply> {
+/// Every title has one: from its source, else from another catalogue, else a drawn one. The text says how long a browser may keep it.
+fn cover(id: i64) -> Result<(Picture, &'static str), Reply> {
+    const REAL: &str = "private, max-age=604800";
     static COVERS: Mutex<(usize, CoverList)> = Mutex::new((0, BTreeMap::new()));
     let t = lib_title(id)?;
     let s = |k: &str| t[k].as_str().unwrap_or("").to_string();
-    if s("cover").is_empty() { return Err(err(404, "No cover")); }
-    let at = (id, s("cover"));
-    if let Some(p) = COVERS.lock().unwrap().1.get(&at) { return Ok(p.clone()); }
-    let p = sources::cover(&s("source"), &s("sid"), &at.1).map_err(source_err)?;
+    // The better one can come soon, so a browser keeps a drawn cover only for a moment.
+    let drawn = || Ok(((covers::draw(&s("name"), &s("author")), "image/svg+xml"), "private, max-age=600"));
+    let other = covers::known(&lib(), id, &s("cover")).map_err(oops)?;
+    if other.as_deref() == Some("") || covers::waiting(id) { return drawn(); }
+    let at = (id, other.clone().unwrap_or(s("cover")));
+    if let Some(p) = COVERS.lock().unwrap().1.get(&at) { return Ok((p.clone(), REAL)); }
+    let got = if at.1.is_empty() { Err(String::new()) } else if other.is_some() { sources::steady(&at.1) } else { sources::cover(&s("source"), &s("sid"), &at.1) };
+    let p = match got {
+        Ok(p) => p,
+        Err(e) => {
+            if !e.is_empty() { eprintln!("cover {id}: {e}"); }
+            // The catalogues that are asked know comics only.
+            if !["my", "pg"].contains(&s("source").as_str()) && covers::gone(&e) { covers::find(id); }
+            return drawn();
+        }
+    };
     if s("source") != "my" && p.0.len() < 4 << 20 {
         let mut c = COVERS.lock().unwrap();
         if c.0 + p.0.len() > 64 << 20 { *c = Default::default(); }
         if c.1.insert(at, p.clone()).is_none() { c.0 += p.0.len(); }
     }
-    Ok(p)
+    Ok((p, REAL))
 }
 
 /// A file name from the browser, without anything that could leave the library folder.
@@ -238,6 +266,7 @@ fn api(req: &mut Request, path: &str, q: &HashMap<String, String>) -> Reply {
     let parts: Vec<&str> = path.trim_start_matches("/api/").split('/').collect();
     match (post, &parts[..]) {
         (false, ["shelf"]) => db::shelf(&lib()).map_or_else(oops, |v| (200, v)),
+        (false, ["saved"]) => save::all(&lib()).map_or_else(oops, |v| (200, v)),
         (false, ["sources"]) => (200, json!(sources::all())),
         (false, ["list"]) => list(q),
         (false, ["extensions"]) => suwayomi::extensions().map_or_else(source_err, |v| (200, v)),
@@ -247,13 +276,15 @@ fn api(req: &mut Request, path: &str, q: &HashMap<String, String>) -> Reply {
         },
         (_, ["title", id, rest @ ..]) => {
             let Ok(id) = id.parse::<i64>() else { return err(404, "No such title") };
-            if let Err(e) = lib_title(id) { return e; }
+            let t = match lib_title(id) { Ok(t) => t, Err(e) => return e };
+            let src = t["source"].as_str().unwrap_or("");
             let key = q.get("key").map_or("", String::as_str);
+            let keys: Vec<&str> = b["keys"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             let r = match (post, rest) {
                 (false, []) => return title_view(id, q.contains_key("again")),
                 (false, ["pages"]) => return match load_pages(id, key) {
                     Ok(Pages::Text(html)) => (200, json!({ "html": html })),
-                    Ok(Pages::Images(l)) => { let n = l.len(); PAGES.lock().unwrap().insert((id, key.into()), (Instant::now(), Arc::new(l))); (200, json!({ "pages": n })) }
+                    Ok(Pages::Images(l)) => { let n = l.len(); *page_slot(id, key).lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), Ok(Arc::new(l)))); (200, json!({ "pages": n })) }
                     Err(e) => e,
                 },
                 (true, ["shelf"]) if ["", "watchlist", "reading", "completed"].contains(&s("shelf")) => db::shelve(&mut lib(), id, s("shelf")),
@@ -263,9 +294,16 @@ fn api(req: &mut Request, path: &str, q: &HashMap<String, String>) -> Reply {
                     if let Err(e) = chapter_sid(id, s("key")) { return e; }
                     db::read_page(&mut lib(), id, s("key"), p, n)
                 }
-                (true, ["mark"]) => {
-                    let keys: Vec<&str> = b["keys"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-                    db::mark(&mut lib(), id, &keys, b["done"] == true)
+                (true, ["mark"]) => db::mark(&mut lib(), id, &keys, b["done"] == true),
+                (_, ["saves" | "save" | "unsave" | "stop"]) => {
+                    let r = match (post, rest[0]) {
+                        (false, "saves") => Ok(()),
+                        (true, "save") => save::add(id, src, &keys),
+                        (true, "unsave") => save::remove(id, s("key")),
+                        (true, "stop") => save::stop(id).map_err(oops),
+                        _ => return err(404, "Not found"),
+                    };
+                    return match r { Ok(()) => save::view(&lib(), id, src).map_or_else(oops, |v| (200, v)), Err(e) => e };
                 }
                 (true, ["link"]) => {
                     let Some(to) = b["to"].as_i64() else { return err(400, "No title") };
@@ -282,9 +320,9 @@ fn api(req: &mut Request, path: &str, q: &HashMap<String, String>) -> Reply {
     }
 }
 
-fn picture(req: Request, r: Result<(Vec<u8>, &'static str), Reply>, keep: &str) {
+fn picture(req: Request, r: Result<(Picture, &str), Reply>) {
     let _ = match r {
-        Ok((b, kind)) => req.respond(Response::from_data(b).with_header(header("Content-Type", kind)).with_header(header("Cache-Control", keep)).with_header(header("X-Content-Type-Options", "nosniff"))),
+        Ok(((b, kind), keep)) => req.respond(Response::from_data(b).with_header(header("Content-Type", kind)).with_header(header("Cache-Control", keep)).with_header(header("X-Content-Type-Options", "nosniff"))),
         Err((code, v)) => req.respond(Response::from_string(v.to_string()).with_status_code(code)),
     };
 }
@@ -301,9 +339,9 @@ fn answer(mut req: Request) {
         let p: Vec<&str> = path.split('/').collect();
         if let ["", "api", "title", id, what @ ("cover" | "page")] = p[..] {
             let id = id.parse().unwrap_or(-1);
-            if what == "cover" { return picture(req, cover(id), "private, max-age=604800"); }
+            if what == "cover" { return picture(req, cover(id)); }
             let n = q.get("n").and_then(|n| n.parse().ok()).unwrap_or(usize::MAX);
-            return picture(req, page_image(id, q.get("key").map_or("", String::as_str), n), "private, max-age=86400");
+            return picture(req, page_image(id, q.get("key").map_or("", String::as_str), n).map(|p| (p, "private, max-age=86400")));
         }
         api(&mut req, path, &q)
     };
@@ -416,6 +454,7 @@ fn main() {
             if let Ok(r) = s.recv() { let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(r))); }
         });
     }
+    thread::spawn(save::work);
     watch()
 }
 

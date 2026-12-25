@@ -24,13 +24,16 @@ const ICON = {
   more: '<path d="M4 6h16v2.200H4zM4 11h16v2.200H4zM4 16h16v2.200H4z"/>',
   back: '<path d="m14.500 5 1.600 1.600L10.700 12l5.400 5.400-1.600 1.600-7-7z"/>',
   check: '<path d="m9.500 17.600-5.100-5.100L6 10.900l3.500 3.500L18 5.900l1.600 1.600z"/>',
+  save: '<path d="M11 4h2v8.2l3-3 1.400 1.400L12 16l-5.400-5.400L8 9.200l3 3zM5 18h14v2H5z"/>',
+  saved: '<path fill-rule="evenodd" d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm-1 5h2v5.200l2-2 1.400 1.400L12 16l-4.400-4.400L9 10.200l2 2z"/>',
+  stop: '<path d="M6.400 5 12 10.600 17.600 5 19 6.400 13.400 12l5.600 5.600-1.400 1.400L12 13.400 6.400 19 5 17.600 10.600 12 5 6.400z"/>',
 };
 const icon = n => `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">${ICON[n]}</svg>`;
 
 const chapterName = c => c.num == null ? c.name || "One shot" : `Chapter ${c.num}`;
 const chapterLabel = (c, story) => story && c.name ? c.name : chapterName(c);
 const ago = s => { const d = (Date.now() / 1000 - s) / 86400; return d < 1 ? "today" : d < 2 ? "yesterday" : d < 30 ? `${Math.floor(d)} days ago` : new Date(s * 1000).toLocaleDateString(); };
-const cover = t => t.cover ? `<img src="/api/title/${t.id}/cover" alt="" loading="lazy" decoding="async">` : "";
+const cover = t => `<img src="/api/title/${t.id}/cover" alt="" loading="lazy" decoding="async">`; // the server draws one if there is none
 
 function card(t, line = "") {
   const mark = t.fresh ? '<span class="new">New chapter</span>' : t.shelf && !("total" in t) ? `<span class="on">${SHELVES[t.shelf]}</span>` : "";
@@ -55,7 +58,7 @@ async function library(shelf) {
   const empty = { reading: ["Nothing open right now", "Start any chapter and the title appears here by itself."], watchlist: ["No plans yet", "Open a title and choose Watchlist to keep it for later."],
     completed: ["Nothing finished yet", "Read every chapter of a title and it moves here by itself. A new chapter moves it back to Reading."] }[shelf];
   const tabs = `<header class="top"><h1>Library</h1></header><div class="tabs" role="tablist">${Object.entries(SHELVES).map(([k, n]) => `<a role="tab" aria-selected="${k === shelf}" href="#/${k}">${n}<i>${of(k).length}</i></a>`).join("")}</div>`;
-  page.innerHTML = `${tabs}${now && shelf === "reading" ? `<section class="hero">${now.cover ? `<img class="wash" src="/api/title/${now.id}/cover" alt="" fetchpriority="high">` : ""}
+  page.innerHTML = `${tabs}${now && shelf === "reading" ? `<section class="hero"><img class="wash" src="/api/title/${now.id}/cover" alt="" fetchpriority="high">
       <a class="cover" href="#/t/${now.id}" tabindex="-1" aria-hidden="true"><b>${esc(now.name)}</b>${cover(now)}</a>
       <div><p class="dim">${now.fresh ? "New chapter" : now.next.page || now.unread < now.total ? "Continue reading" : "Up next"}</p><h2>${esc(now.name)}</h2><p>${esc(chapterLabel(now.next, story))}${now.next.pages && !story ? `, page ${now.next.page + 1} of ${now.next.pages}` : ""}</p>
       ${pct ? `<progress max="100" value="${pct}" aria-label="Chapter progress"></progress>` : ""}<a class="main" href="#/r/${now.id}/${encodeURIComponent(now.next.key)}">${now.next.page ? "Continue" : "Read"}</a></div></section>` : ""}
@@ -129,14 +132,36 @@ let pressed = false;
 addEventListener("pointerdown", () => pressed = true, true);
 for (const e of ["pointerup", "pointercancel"]) addEventListener(e, () => setTimeout(() => pressed = false, 50), true);
 const lifted = async () => { for (let i = 0; pressed && i < 40; i++) await new Promise(r => setTimeout(r, 50)); };
+// Saved chapters: the server has one queue for all titles. saves: chapter key -> its state, for the title on the page; asks: how many orders there were.
+let saves, asks = 0, saveTimer;
+const waiting = () => Object.values(saves || {}).filter(s => s.state === "wait").length;
+function drawSaves(id, ch) {
+  clearTimeout(saveTimer);
+  if (!saves || !ch.length) return;
+  const my = run, of = new Map(ch.map(c => [c.key, c]));
+  $$("[data-save]").forEach(b => {
+    const s = saves[b.dataset.save], st = s?.state || "", note = $("i", b.parentElement);
+    const line = { wait: s?.page ? `${s.rest ? "The source asked for a break at" : "Saving"} page ${s.page} of ${s.pages}` : "Waiting to be saved", done: "Saved", fail: `Not saved. ${s?.error}` }[st] || "";
+    note.textContent = line && note.nextSibling ? `${line} · ` : line;
+    if (b.dataset.state === st) return;
+    b.dataset.state = st; b.innerHTML = st === "fail" ? "Try again" : icon({ wait: "stop", done: "saved" }[st] || "save");
+    b.setAttribute("aria-label", `${{ wait: "Do not save", done: "Remove the saved copy of", fail: "Try again to save" }[st] || "Save"} ${chapterName(of.get(b.dataset.save) || {})}`);
+  });
+  const n = waiting(), all = $("#saveall"); all.textContent = n ? `Stop saving (${n})` : "Save all"; all.hidden = !n && ch.every(c => saves[c.key]?.state === "done");
+  if (n) saveTimer = setTimeout(async () => {
+    const a = asks, v = await api(`title/${id}/saves`).catch(() => null);
+    await lifted();
+    if (my === run) { if (v && a === asks) saves = v; drawSaves(id, saved.chapters); }
+  }, 2000);
+}
 async function title(id, again, known) {
-  const my = run, n = made;
+  const my = run, n = made, a = asks;
   if (!$(".title")) page.innerHTML = '<p class="end">Opening</p>';
   const t = known || await api(`title/${id}${again ? "?again" : ""}`);
   if (!known) await lifted();
   if (my !== run) return;
   if (!known && n !== made) return again && !saving ? title(id) : undefined; // a change after the question: its save asks again
-  if (!known) saved = t;
+  if (!known) { saved = t; if (a === asks) saves = t.saves; }
   const story = t.kind === "Story", ch = t.chapters, left = ch.filter(c => !c.done);
   const last = ch.findLastIndex(c => c.done), next = ch.filter(c => !c.done && c.page).pop() || ch.slice(last + 1).find(c => !c.done) || left[0];
   const src = (await getSources()).find(s => s.id === t.source)?.name;
@@ -144,9 +169,9 @@ async function title(id, again, known) {
   const bits = [t.author, t.kind, t.status && (/^completed$/i.test(t.status) ? "Finished" : t.status[0].toUpperCase() + t.status.slice(1).toLowerCase()), src].filter(Boolean);
   const top = scrollY; document.title = `${t.name} - Omniread`;
   // New chapters come in above the others: the first one on the screen keeps its place, so a tap lands where it was aimed.
-  const y = b => b.getBoundingClientRect().top, first = (!known || known === saved) && drawn === newest && $$(".chapters button").find(b => y(b) > 0 && y(b) < innerHeight), was = first && y(first);
+  const y = b => b.getBoundingClientRect().top, first = (!known || known === saved) && drawn === newest && $$(".chapters [data-key]").find(b => y(b) > 0 && y(b) < innerHeight), was = first && y(first);
   drawn = newest;
-  page.innerHTML = `<article class="title"><header>${t.cover ? `<img class="wash" src="/api/title/${id}/cover" alt="" fetchpriority="high">` : ""}<span class="cover"><b>${esc(t.name)}</b>${cover(t)}</span>
+  page.innerHTML = `<article class="title"><header><img class="wash" src="/api/title/${id}/cover" alt="" fetchpriority="high"><span class="cover"><b>${esc(t.name)}</b>${cover(t)}</span>
       <div class="info"><h1>${esc(t.name)}</h1><p class="dim">${bits.map(esc).join(" · ")}</p>
       ${next ? `<a class="main" href="#/r/${id}/${encodeURIComponent(next.key)}">${story && last < 0 && !next.page ? "Start reading" : `${next.page ? "Continue" : last < 0 ? "Start" : "Read"} ${esc(chapterLabel(next, story))}`}</a>` : ch.length ? `<a class="quiet" href="#/r/${id}/${encodeURIComponent(ch[0].key)}">Read again</a>` : ""}
       <div class="shelfpick" role="group" aria-label="Shelf">${["watchlist", "reading", "completed"].map(k => `<button data-shelf="${k}" aria-pressed="${t.shelf === k}">${SHELVES[k]}</button>`).join("")}</div>
@@ -155,14 +180,14 @@ async function title(id, again, known) {
     ${t.descr ? `<p class="descr">${esc(t.descr)}</p><button class="link" id="desc" aria-expanded="false" hidden>Read more</button>` : ""}
     ${t.source === "none" ? `<div class="empty"><h2>This title needs a source</h2><p>It came from an import, and no source has a title with the same name yet. Search for it and choose the right one. Your progress moves with it.</p>
       <form class="find"><input type="search" name="q" value="${esc(t.name)}" aria-label="Search"><button class="main">Search</button></form><div id="pick"></div></div>`
-    : `<div class="chaph"><h2>${ch.length || "No"} chapter${ch.length === 1 ? "" : "s"}${left.length && left.length < ch.length ? `<small>${left.length} unread</small>` : ""}</h2>${story || ch.length < 2 ? "" : `<button class="link" id="order">${newest ? "Newest first" : "Oldest first"}</button>`}<button class="link" id="again">Check now</button></div>
+    : `<div class="chaph"><h2>${ch.length || "No"} chapter${ch.length === 1 ? "" : "s"}${left.length && left.length < ch.length ? `<small>${left.length} unread</small>` : ""}</h2>${story || ch.length < 2 ? "" : `<button class="link" id="order">${newest ? "Newest first" : "Oldest first"}</button>`}${t.saves && ch.length ? '<button class="link" id="saveall"></button>' : ""}<button class="link" id="again">Check now</button></div>
       ${ch.length ? `<ol class="chapters">${(newest && !story ? [...ch].reverse() : ch).map(c => `<li class="${c.done ? "done" : ""}"><a href="#/r/${id}/${encodeURIComponent(c.key)}"><b>${esc(chapterLabel(c, story))}</b>
-        <small>${[c.num != null && !story ? c.name : "", c.grp, c.at, !c.done && c.page ? (story ? `${c.page + 1}% read` : `page ${c.page + 1} of ${c.pages}`) : ""].filter(Boolean).map(esc).join(" · ")}</small></a>
+        <small><i></i>${[c.num != null && !story ? c.name : "", c.grp, c.at, !c.done && c.page ? (story ? `${c.page + 1}% read` : `page ${c.page + 1} of ${c.pages}`) : ""].filter(Boolean).map(esc).join(" · ")}</small></a>${t.saves ? `<button data-save="${esc(c.key)}"></button>` : ""}
         <button data-key="${esc(c.key)}" aria-label="${c.done ? "Mark as unread" : "Mark as read"}" aria-pressed="${c.done}">${icon("check")}</button></li>`).join("")}</ol>
         ${left.length ? '<p class="dim hint">Hold a check mark to mark every chapter up to there as read.</p>' : ""}`
       : `<div class="empty"><p>${esc(src || "This source")} has no English chapters of this title to read here.</p><a class="main" href="#/search/${encodeURIComponent(t.name)}">Search every source</a></div>`}`}</article>`;
   if (top) scrollTo(0, top);
-  const same = first && $$(".chapters button").find(b => b.dataset.key === first.dataset.key); if (same) scrollBy(0, y(same) - was);
+  const same = first && $$(".chapters [data-key]").find(b => b.dataset.key === first.dataset.key); if (same) scrollBy(0, y(same) - was);
   // A list that fits the screen cannot scroll, so its rows did move: a tap in the next moment was aimed at the old place.
   const moved = same && Math.abs(y(same) - was) > 4 ? Date.now() + 300 : 0;
   const act = (path, body, change) => {
@@ -176,20 +201,32 @@ async function title(id, again, known) {
   // The chapter list is older than an hour: it is on the page already, and new chapters come in when the source answers.
   if (t.old && asked !== my) { asked = my; api(`title/${id}?again`).then(async v => {
     await lifted();
-    const plain = x => JSON.stringify({ ...x, checked: 0, old: false });
+    const plain = x => JSON.stringify({ ...x, checked: 0, old: false, saves: 0 });
     if (my !== run || plain(v) === plain(t)) return;
     if (made === n) title(id, false, saved = v); else if (!saving) title(id).catch(tell);
   }).catch(() => {}); }
   const d = $(".descr"), db = $("#desc"); if (d) { db.hidden = d.scrollHeight <= d.clientHeight; db.onclick = d.onclick = () => { if (db.hidden || String(getSelection())) return; const on = d.classList.toggle("open"); db.setAttribute("aria-expanded", on); db.textContent = on ? "Show less" : "Read more"; }; }
   if ($("#order")) $("#order").onclick = () => { newest = !newest; localStorage.setItem("or-newest", newest ? "1" : "0"); title(id); };
   if ($("#again")) $("#again").onclick = e => { e.target.textContent = "Checking"; title(id, true).catch(tell); };
-  $$(".chapters button").forEach(b => {
+  $$(".chapters [data-key]").forEach(b => {
     const k = b.dataset.key, done = b.getAttribute("aria-pressed") === "true"; let timer, held = false;
     b.onpointerdown = () => { held = Date.now() < moved; if (!held) timer = setTimeout(() => { if (!b.isConnected) return; held = true; mark(ch.slice(0, ch.findIndex(c => c.key === k) + 1).map(c => c.key), true); }, 550); };
     b.onpointerup = b.onpointerleave = b.onpointercancel = () => clearTimeout(timer);
     b.oncontextmenu = e => e.preventDefault();
     b.onclick = () => { if (!held) mark([k], !done); held = false; };
   });
+  drawSaves(id, ch);
+  const order = (path, body) => { asks++; api(`title/${id}/${path}`, body).then(v => { if (my === run) { saves = v; drawSaves(id, ch); } }).catch(tell); };
+  $$("[data-save]").forEach(b => b.onclick = () => {
+    const k = b.dataset.save, st = saves[k]?.state;
+    if (!st || st === "fail") return order("save", { keys: [k] });
+    if (st === "wait" || confirm(`Remove the saved copy of ${chapterName(ch.find(c => c.key === k))}? The other saved chapters stay.`)) order("unsave", { key: k });
+  });
+  if ($("#saveall")) $("#saveall").onclick = () => {
+    if (waiting()) return order("stop", {});
+    const keys = ch.filter(c => saves[c.key]?.state !== "done").map(c => c.key);
+    if (confirm(`Save ${keys.length} chapter${keys.length === 1 ? "" : "s"} on the server? They load one after the other.`)) order("save", { keys });
+  };
   const f = $(".title .find"); if (f) f.onsubmit = async e => {
     e.preventDefault(); const pick = $("#pick"); pick.innerHTML = '<p class="end">Searching</p>';
     const rows = await Promise.all((await getSources()).map(async s => [s, await api(`list?src=${encodeURIComponent(s.id)}&what=search&q=${encodeURIComponent(f.q.value)}`).catch(() => [])]));
@@ -235,7 +272,9 @@ async function reader(id, key) {
   const forward = () => next ? (save(true), go(next)) : (save(true), location.hash = `#/t/${id}`);
   let stop = () => {}, jump = () => {};
 
-  const broken = img => { const b = document.createElement("button"); b.className = "broken quiet"; b.textContent = `Page ${+img.dataset.n + 1} did not load. Try again`; b.onclick = e => { e.stopPropagation(); img.hidden = false; img.src = src(img.dataset.n) + "&t=" + Date.now(); b.remove(); }; img.hidden = true; img.after(b); };
+  const broken = img => { const b = document.createElement("button"); b.className = "broken quiet"; b.textContent = `Page ${+img.dataset.n + 1} did not load. Try again`; b.onclick = e => { e.stopPropagation(); img.hidden = false; img.src = src(img.dataset.n) + "&t=" + Date.now(); b.remove(); }; img.hidden = true; img.after(b);
+    // A source that asked for a break answers again later: three tries by itself.
+    const n = img.dataset.tries = +(img.dataset.tries || 0) + 1; if (n < 4) setTimeout(() => b.isConnected && b.click(), 31000); };
 
   function strip() {
     sheet.className = "sheet strip";
@@ -250,7 +289,7 @@ async function reader(id, key) {
       const mid = innerHeight / 2; let n = imgs.findIndex(m => (m.hidden ? m.nextSibling : m).getBoundingClientRect().bottom > mid);
       if (n < 0 || $(".after", sheet).getBoundingClientRect().top < innerHeight) n = total - 1;
       if (n === total - 1 && !imgs[n].classList.contains("in")) n = Math.min(at, n); // the last page counts when it is really there
-      for (let k = n - 1; k <= n + 4; k++) load(k);
+      for (let k = n - 1; k <= n + 10; k++) load(k); // the browser asks for 6 at one time
       if (n !== at || sent < 0) show(n);
     };
     jump = n => { load(n); imgs[n].scrollIntoView(); };
@@ -261,7 +300,7 @@ async function reader(id, key) {
   }
   function single() {
     sheet.className = "sheet single"; scrollTo(0, 0);
-    let over = false;
+    let over = false; const ahead = new Set(); // asked for once, also when a page does not load
     jump = n => {
       over = n >= total;
       if (over) { sheet.innerHTML = endCard; $("button", sheet)?.addEventListener("click", forward); return; }
@@ -270,7 +309,7 @@ async function reader(id, key) {
       m.onload = () => {
         show(n); // a page counts as read when it is on the screen
         if (!localStorage.getItem(`or-mode-${id}`) && m.naturalHeight > m.naturalWidth * 2.2) { mode = $("select").value = "strip"; start(); return; }
-        for (let k = 1; k <= 3; k++) if (n + k < total) new Image().src = src(n + k);
+        for (let k = n + 1; k <= n + 10 && k < total; k++) if (!ahead.has(k)) { ahead.add(k); new Image().src = src(k); }
       };
       out.textContent = `${n + 1} / ${total}`; at = n; slide.value = n;
     };
@@ -320,6 +359,7 @@ async function more() {
       <form id="lines"><textarea name="t" rows="5" aria-label="Titles" required></textarea><select name="shelf" aria-label="Shelf">${Object.entries(SHELVES).map(([k, n]) => `<option value="${k}">${n}</option>`).join("")}</select><button class="main">Add titles</button></form><p class="result" role="status"></p></section>
     <section><h2>Add your own files</h2><p>CBZ and ZIP comics, EPUB books, and text files. Give several files one title to read them as its chapters.</p>
       <form id="up"><input name="title" placeholder="Title (optional for a single book)" aria-label="Title"><label class="main file">Choose files<input type="file" name="f" multiple accept=".cbz,.zip,.epub,.txt,.html,.htm"></label></form><p class="result" role="status"></p></section>
+    <section id="kept"><h2>Saved chapters</h2><p class="dim">Loading</p></section>
     <section id="ext"><h2>Sources</h2><p class="dim">Loading</p></section>
     <section><h2>On your phone</h2><p>Open the share menu of the browser and choose <b>Add to Home Screen</b>. Omniread then opens like an app. Keep the device on the same private network.</p></section></div>`;
   const say = (el, m) => $(".result", el.closest("section")).textContent = m;
@@ -333,6 +373,9 @@ async function more() {
     up.f.value = ""; say(up, `Added ${n} file${n === 1 ? "" : "s"}. Open Discover, then My files.`);
   };
   extensions(my);
+  const gb = n => n < 2 ** 30 ? `${Math.ceil(n / 2 ** 20)} MB` : `${+(n / 2 ** 30).toFixed(1)} GB`, v = await api("saved").catch(e => ({ error: e.message }));
+  if (my === run) $("#kept").innerHTML = `<h2>Saved chapters</h2><p>${esc(v.error || `${gb(v.used)} of ${gb(v.limit)} used. Save chapters on the page of a title. The reader then opens them without the source.`)}</p>
+    <ul class="exts">${(v.titles || []).map(t => `<li><a href="#/t/${t.id}"><b>${esc(t.name)}</b><small>${t.count} chapter${t.count === 1 ? "" : "s"}, ${gb(t.bytes)}</small></a></li>`).join("")}</ul>`;
 }
 let extPassword = ""; // kept only while the page is open
 async function extensions(my, q = "") {

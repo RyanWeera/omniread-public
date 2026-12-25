@@ -2,7 +2,7 @@
 //   md  MangaDex   pg  Project Gutenberg   my  files in BOOKS_DIR   sw:<id>  a Suwayomi extension (suwayomi.rs)
 use crate::{suwayomi, text};
 use serde_json::{json, Value};
-use std::{env, fs, path::{Path, PathBuf}, sync::{LazyLock, Mutex}, time::{Duration, Instant}};
+use std::{collections::HashMap, env, fs, path::{Path, PathBuf}, sync::{LazyLock, Mutex}, time::{Duration, Instant}};
 
 pub type Res<T> = Result<T, String>;
 
@@ -31,7 +31,33 @@ pub static WEB: LazyLock<ureq::Agent> = LazyLock::new(|| ureq::Agent::config_bui
     .user_agent("omniread/0.1 (self-hosted reader)").build().into());
 
 pub fn bytes(url: &str, max: u64) -> Res<Vec<u8>> {
-    let mut r = WEB.get(url).call().map_err(|e| format!("source did not answer: {e}"))?;
+    fetch(url, max)
+}
+
+const BREAK: &str = "source asks for a break of ";
+/// The time in an error of `fetch` that asks for a break.
+pub fn break_of(e: &str) -> Option<Duration> { e.strip_prefix(BREAK)?.split(' ').next()?.parse().ok().map(Duration::from_secs) }
+
+/// A site that answers 429, or 503 with Retry-After, gets no more questions until its time is over: a short wait is
+/// waited out here, a long one is an error at once.
+pub fn fetch(url: &str, max: u64) -> Res<Vec<u8>> {
+    static REST: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
+    let host = url.split('/').nth(2).unwrap_or("");
+    let left = REST.lock().unwrap().get(host).map_or(Duration::ZERO, |t| t.saturating_duration_since(Instant::now()));
+    if left > Duration::from_secs(10) { return Err(format!("{BREAK}{} seconds", left.as_secs() + 1)); }
+    std::thread::sleep(left);
+    // A public address must not lead on to a plain one, such as a device in the home network.
+    let get = WEB.get(url).config().http_status_as_error(false).https_only(url.starts_with("https:")).build();
+    let mut r = get.call().map_err(|e| format!("source did not answer: {e}"))?;
+    let code = r.status().as_u16();
+    let after = r.headers().get("Retry-After").and_then(|v| v.to_str().ok());
+    if code == 429 || code == 503 && after.is_some() {
+        // Without a number of seconds (none, or a date): half a minute.
+        let wait = after.and_then(|v| v.trim().parse().ok()).unwrap_or(30).min(3600);
+        REST.lock().unwrap().insert(host.into(), Instant::now() + Duration::from_secs(wait));
+        return Err(format!("{BREAK}{wait} seconds"));
+    }
+    if code >= 400 { return Err(format!("source did not answer: http status: {code}")); }
     r.body_mut().with_config().limit(max).read_to_vec().map_err(|e| format!("source stopped answering: {e}"))
 }
 
@@ -82,7 +108,14 @@ const MD_INC: &str = "includes[]=cover_art&includes[]=author&includes[]=artist";
 
 fn md_list(what: &str, q: &str, page: u32) -> Res<Vec<Found>> {
     let by = match what { "search" => format!("title={}&order[relevance]=desc", enc(q)), "latest" => "order[latestUploadedChapter]=desc".into(), _ => "order[followedCount]=desc".into() };
-    let v = md(&format!("/manga?limit=30&offset={}&{MD_INC}&contentRating[]=safe&contentRating[]=suggestive&hasAvailableChapters=true&availableTranslatedLanguage[]=en&{by}", page * 30))?;
+    md_ask(&format!("offset={}&hasAvailableChapters=true&availableTranslatedLanguage[]=en&{by}", page * 30))
+}
+
+/// Every work with this name, also one without chapters: its cover is there all the same.
+pub fn md_works(name: &str) -> Res<Vec<Found>> { md_ask(&format!("title={}&order[relevance]=desc", enc(name))) }
+
+fn md_ask(by: &str) -> Res<Vec<Found>> {
+    let v = md(&format!("/manga?limit=30&{MD_INC}&contentRating[]=safe&contentRating[]=suggestive&{by}"))?;
     Ok(v["data"].as_array().into_iter().flatten().map(md_found).collect())
 }
 
@@ -262,6 +295,9 @@ fn pictures(p: &Path) -> Res<Vec<String>> {
     Ok(v)
 }
 
+/// The same as addresses for `image`.
+pub fn files(p: &Path) -> Res<Vec<String>> { Ok(pictures(p)?.iter().map(|n| format!("file:{}|{n}", p.display())).collect()) }
+
 fn book(p: &Path) -> Res<Vec<text::Section>> {
     if ext(p) == "epub" { return Ok(text::epub(&mut zip_of(p)?)); }
     if fs::metadata(p).is_ok_and(|m| m.len() > 32 << 20) { return Err("This text file is too large to open".into()); }
@@ -272,8 +308,8 @@ fn book(p: &Path) -> Res<Vec<text::Section>> {
 fn my_pages(sid: &str, ch: &str) -> Res<Pages> {
     let root = books_dir().join(sid);
     let p = if root.is_dir() { root.join(ch) } else { root.clone() };
-    let pics = pictures(&p)?;
-    if !pics.is_empty() { return Ok(Pages::Images(pics.iter().map(|n| format!("file:{}|{n}", p.display())).collect())); }
+    let pics = files(&p)?;
+    if !pics.is_empty() { return Ok(Pages::Images(pics)); }
     let b = book(&p)?;
     Ok(Pages::Text(if root.is_dir() { b.into_iter().map(|x| x.1).collect() } else { b.into_iter().nth(ch.parse().unwrap_or(0)).map(|x| x.1).ok_or("This chapter is not in the file")? }))
 }
@@ -363,9 +399,20 @@ pub fn image(at: &str) -> Res<(Vec<u8>, &'static str)> {
     Ok((b, kind))
 }
 
+/// A full shelf asks for many covers at once, and some connections drop: those are asked again.
+pub fn steady(at: &str) -> Res<(Vec<u8>, &'static str)> {
+    let mut r = image(at);
+    for n in 1..4 {
+        if !r.as_ref().is_err_and(|e| e.contains(": io: ")) { break; }
+        std::thread::sleep(Duration::from_millis(200 * n));
+        r = image(at);
+    }
+    r
+}
+
 /// The cover of a title of our own: its first page.
 pub fn cover(src: &str, sid: &str, cover: &str) -> Res<(Vec<u8>, &'static str)> {
-    if src != "my" { return image(cover).or_else(|_| image(cover)); } // a full shelf asks for many at once, and some connections drop
+    if src != "my" { return steady(cover); }
     let ch = my_chapters(sid)?.into_iter().next().map(|c| c.sid).unwrap_or_default();
     match my_pages(sid, &ch)? { Pages::Images(p) => image(&p[0]), _ => Err("No cover".into()) }
 }
@@ -373,6 +420,34 @@ pub fn cover(src: &str, sid: &str, cover: &str) -> Res<(Vec<u8>, &'static str)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_site_that_asks_for_a_break_gets_one() {
+        // Answers one request with this status and Retry-After, then one with 200.
+        let site = |code: u16, after: Option<&'static str>| {
+            let s = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/a", s.server_addr());
+            std::thread::spawn(move || for (code, after) in [(code, after), (200, None)] {
+                let mut r = tiny_http::Response::from_string("ok").with_status_code(code);
+                if let Some(a) = after { r.add_header(tiny_http::Header::from_bytes("Retry-After", a).unwrap()); }
+                s.recv().unwrap().respond(r).unwrap();
+            });
+            url
+        };
+        let ask = |u: &str| { let t = Instant::now(); (fetch(u, 99), t.elapsed()) };
+        let short = site(429, Some("1"));
+        assert_eq!(break_of(&ask(&short).0.unwrap_err()), Some(Duration::from_secs(1)));
+        let (r, t) = ask(&short);
+        assert!(r.unwrap() == b"ok" && t > Duration::from_millis(900), "{t:?}");
+        for long in [site(429, None), site(503, Some("60"))] {
+            assert!(ask(&long).0.is_err());
+            let (r, t) = ask(&long);
+            assert!(r.unwrap_err().contains("break") && t < Duration::from_millis(500), "{t:?}");
+        }
+        let gone = site(404, None);
+        assert_eq!(ask(&gone).0.unwrap_err(), "source did not answer: http status: 404");
+        assert_eq!(ask(&gone).0.unwrap(), b"ok"); // other errors ask for no break
+    }
 
     #[test]
     fn chapter_numbers_and_order() {

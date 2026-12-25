@@ -1,6 +1,7 @@
 target/
 data/
 books/
+saved/
 .env
 *.db
 *.sqlite*
