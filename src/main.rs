@@ -15,7 +15,8 @@ use tiny_http::{Header, Method, Request, Response, Server};
 
 const MAX_BODY: u64 = 64 << 20; // a Paperback backup can be large
 const MAX_JSON: u64 = 1 << 20;
-const MAX_UPLOAD: u64 = 4 << 30;
+const LISTEN: &str = "127.0.0.1:80"; // other devices get in only when ADDR says so
+const HOSTS: &str = "localhost,127.0.0.1";
 const RECHECK: i64 = 4 * 3600; // seconds between looks for new chapters
 
 type Reply = (u16, Value);
@@ -39,6 +40,22 @@ fn err(code: u16, m: impl ToString) -> Reply { (code, json!({ "error": m.to_stri
 fn oops(e: rusqlite::Error) -> Reply { eprintln!("library: {e}"); err(500, "The library could not do that") }
 fn source_err(e: String) -> Reply { eprintln!("source: {e}"); err(502, e) }
 fn done() -> Reply { (200, json!({ "ok": true })) }
+
+/// The largest own file, in bytes. A whole volume as CBZ is mostly below 256 MB.
+fn max_upload() -> u64 { env::var("MAX_UPLOAD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(256).saturating_mul(1 << 20) }
+
+/// There is no sign-in, so every request comes through here first. `hosts`: the names of this server. Another name is a
+/// web site that points its own name at this address (DNS rebinding). A change must come from our own page, or from a
+/// program such as n8n, which sends no Origin.
+fn refuse(req: &Request, hosts: &str) -> Option<Reply> {
+    let get = |k: &'static str| req.headers().iter().find(|h| h.field.equiv(k)).map(|h| h.value.as_str().to_ascii_lowercase());
+    let host = get("Host").unwrap_or_default();
+    let name = host.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(&*host, |(n, _)| n);
+    if name.is_empty() || !hosts.split(',').any(|h| h.trim().eq_ignore_ascii_case(name)) { return Some(err(403, "This server does not answer to that name. Add it to ALLOWED_HOSTS")); }
+    let ours = get("Sec-Fetch-Site").is_none_or(|s| s == "same-origin" || s == "none")
+        && get("Origin").is_none_or(|o| o.split_once("://").is_some_and(|(_, h)| h == host));
+    (!ours && !matches!(req.method(), Method::Get | Method::Head)).then(|| err(403, "Not from this page"))
+}
 
 fn header(k: &str, v: &str) -> Header { Header::from_bytes(k, v).expect("header") }
 
@@ -159,24 +176,25 @@ fn safe_name(s: &str) -> String {
     format!("{}{end}", stem[..stem.floor_char_boundary(200)].trim())
 }
 
-fn upload(req: &mut Request, q: &HashMap<String, String>) -> Reply {
+fn upload(req: &mut Request, q: &HashMap<String, String>, max: u64) -> Reply {
     let get = |k: &str| safe_name(q.get(k).map_or("", String::as_str));
     let (name, series) = (get("name"), get("title"));
     if name.is_empty() || !sources::FILES.contains(&sources::ext(Path::new(&name)).as_str()) { return err(400, "Use a CBZ, ZIP, EPUB, TXT or HTML file"); }
+    let want = req.body_length().map(|n| n as u64);
+    if want.is_some_and(|w| w > max) { return err(413, "The file is too large"); }
     let dir = if series.is_empty() { sources::books_dir() } else { sources::books_dir().join(&series) };
     let to = dir.join(&name);
     if to.exists() { return err(409, format!("{name} is already in the library")); }
     let part = dir.join(format!(".{name}.part"));
-    let want = req.body_length().map(|n| n as u64);
     let mut save = || -> std::io::Result<u64> {
         fs::create_dir_all(&dir)?;
-        let n = std::io::copy(&mut req.as_reader().take(MAX_UPLOAD + 1), &mut fs::File::create(&part)?)?;
-        if want.is_some_and(|w| w != n) && n <= MAX_UPLOAD { return Err(std::io::Error::other("the connection closed before the end of the file")); }
-        if n <= MAX_UPLOAD { fs::rename(&part, &to)?; }
+        let n = std::io::copy(&mut req.as_reader().take(max.saturating_add(1)), &mut fs::File::create(&part)?)?;
+        if want.is_some_and(|w| w != n) && n <= max { return Err(std::io::Error::other("the connection closed before the end of the file")); }
+        if n <= max { fs::rename(&part, &to)?; }
         Ok(n)
     };
     match save() {
-        Ok(n) if n <= MAX_UPLOAD => {
+        Ok(n) if n <= max => {
             // A new chapter in a title that is on a shelf counts at once.
             let sid = if series.is_empty() { name } else { series };
             let id: Option<i64> = lib().query_row("SELECT id FROM title WHERE source='my' AND sid=?", [&sid], |r| r.get(0)).optional().unwrap_or(None);
@@ -248,7 +266,7 @@ fn auto_check(req: &Request) -> Reply {
 
 fn api(req: &mut Request, path: &str, q: &HashMap<String, String>) -> Reply {
     let post = *req.method() == Method::Post;
-    if post && path == "/api/upload" { return upload(req, q); }
+    if post && path == "/api/upload" { return upload(req, q, max_upload()); }
     static IMPORT: Mutex<()> = Mutex::new(());
     let import = path == "/api/import";
     let _one = import.then(|| IMPORT.lock().unwrap_or_else(|e| e.into_inner())); // a backup takes much memory
@@ -331,11 +349,12 @@ fn answer(mut req: Request) {
     let url = req.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     let q: HashMap<String, String> = query.split('&').filter(|p| !p.is_empty()).map(|p| p.split_once('=').unwrap_or((p, ""))).map(|(k, v)| (k.into(), text::unquote(&v.replace('+', " ")))).collect();
-    if !path.starts_with("/api/") { return site(req, path); }
+    let refused = refuse(&req, &env::var("ALLOWED_HOSTS").unwrap_or(HOSTS.into()));
+    if refused.is_none() && !path.starts_with("/api/") { return site(req, path); }
     // A page of another site cannot add this header, so it cannot change a library.
     let safe = *req.method() == Method::Get || req.headers().iter().any(|h| h.field.equiv("X-Omniread"));
     // n8n is not a page: its key takes the place of that header, for this path only.
-    let r = if path == "/api/auto/check" { auto_check(&req) } else if !safe { err(403, "Not from this page") } else if !matches!(req.method(), Method::Get | Method::Post) { err(405, "Not allowed") } else {
+    let r = if let Some(r) = refused { r } else if path == "/api/auto/check" { auto_check(&req) } else if !safe { err(403, "Not from this page") } else if !matches!(req.method(), Method::Get | Method::Post) { err(405, "Not allowed") } else {
         let p: Vec<&str> = path.split('/').collect();
         if let ["", "api", "title", id, what @ ("cover" | "page")] = p[..] {
             let id = id.parse().unwrap_or(-1);
@@ -444,7 +463,7 @@ fn round(tried: &mut HashMap<i64, (usize, Instant)>) -> rusqlite::Result<()> {
 
 fn main() {
     drop(lib());
-    let addr = env::var("ADDR").unwrap_or("0.0.0.0:80".into());
+    let addr = env::var("ADDR").unwrap_or(LISTEN.into());
     let server = Arc::new(Server::http(&addr).unwrap_or_else(|e| { eprintln!("cannot listen on {addr}: {e}"); process::exit(1) }));
     println!("omniread listening on {addr}");
     // Pictures come through here, so many requests wait for a source at one time.
@@ -460,6 +479,43 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    use tiny_http::{Method, Request, TestRequest};
+    fn request(m: Method, h: &[(&str, &str)]) -> Request {
+        h.iter().fold(TestRequest::new().with_method(m), |r, (k, v)| r.with_header(super::header(k, v))).into()
+    }
+    #[test]
+    fn only_the_names_of_the_server_are_answered() {
+        let ok = |host: &str, l: &str| super::refuse(&request(Method::Get, &[("Host", host)]), l).is_none();
+        for h in ["localhost", "localhost:8080", "127.0.0.1:8080", "LOCALHOST"] { assert!(ok(h, super::HOSTS), "{h}"); }
+        for h in ["", ":80", "evil.example", "evil.example:8080", "localhost.evil.example", "192.0.2.7:8080", "localhost:80:x"] { assert!(!ok(h, super::HOSTS), "{h}"); }
+        assert!(super::refuse(&request(Method::Get, &[]), super::HOSTS).is_some());
+        for h in ["books:5082", "192.0.2.7:5082", "[::1]:5082", "[::1]"] { assert!(ok(h, "books, 192.0.2.7 ,[::1]"), "{h}"); }
+        assert!(!ok("localhost", "books") && !ok("", "") && !ok("", "books,"));
+    }
+    #[test]
+    fn another_site_cannot_change_anything() {
+        let ok = |m: Method, h: &[(&str, &str)]| super::refuse(&request(m, &[&[("Host", "localhost:8080")], h].concat()), super::HOSTS).is_none();
+        assert!(ok(Method::Post, &[])); // n8n and scripts: no Origin
+        assert!(ok(Method::Post, &[("Origin", "http://localhost:8080")]));
+        assert!(ok(Method::Post, &[("Origin", "http://localhost:8080"), ("Sec-Fetch-Site", "same-origin")]));
+        for o in ["http://evil.example", "http://localhost:9999", "http://localhost", "null", ""] {
+            for m in [Method::Post, Method::Put, Method::Delete, Method::Options] { assert!(!ok(m, &[("Origin", o)]), "{o}"); }
+        }
+        for s in ["cross-site", "same-site"] { assert!(!ok(Method::Post, &[("Sec-Fetch-Site", s)]), "{s}"); }
+        assert!(ok(Method::Get, &[("Sec-Fetch-Site", "cross-site")])); // a link to the app
+    }
+    #[test]
+    fn listens_on_this_computer_only() {
+        assert!(super::LISTEN.parse::<std::net::SocketAddr>().unwrap().ip().is_loopback());
+    }
+    #[test]
+    fn a_too_large_upload_is_refused_before_it_is_read() {
+        let q = [("name".to_string(), "too large.cbz".to_string())].into();
+        let r = super::upload(&mut TestRequest::new().with_method(Method::Post).with_body("12345678901").into(), &q, 10);
+        assert_eq!(r.0, 413);
+        assert!(!super::sources::books_dir().join("too large.cbz").exists());
+        assert_eq!(super::max_upload(), 256 << 20);
+    }
     #[test]
     fn extensions_need_the_password() {
         assert!(super::owner("", "").is_err());

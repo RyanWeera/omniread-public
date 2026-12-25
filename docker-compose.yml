@@ -32,6 +32,10 @@ services:
         mem_limit: 2g
         environment:
             ADDR: 0.0.0.0:8080
+            # The names and addresses that open the app (without port). Another name gets 403.
+            ALLOWED_HOSTS: reader.example,localhost,127.0.0.1
+            # The largest own file. client_max_body_size in nginx.conf must be at least as large.
+            MAX_UPLOAD_MB: "256"
             DATA_DIR: /data
             BOOKS_DIR: /books
             SAVED_DIR: /saved
