@@ -44,7 +44,21 @@ Then open `http://127.0.0.1:8080`. Without `ADDR`, the program listens on `127.0
 computer can open it.
 
 `docker-compose.yml` is an example setup with nginx in front. Change the paths and names to your own.
-Copy the built program to `/srv/appdata/omniread/bin` before you start it.
+Before you start it:
+
+1. Build the program for Alpine Linux, because the example runs it in an Alpine container. A normal Linux build
+   does not start there. The result is `target/release/omniread`:
+
+   ```
+   docker run --rm -v "$PWD":/src -w /src rust:1-alpine sh -c "apk add --no-cache musl-dev gcc && cargo build --release"
+   ```
+
+2. Make the folders `bin`, `data`, `books` and `sources` in `/srv/appdata/omniread`, and the folder
+   `/srv/omniread-saved`.
+3. Copy the program to `/srv/appdata/omniread/bin/omniread` and `nginx.conf` to
+   `/srv/appdata/omniread/nginx.conf`.
+4. Give `data`, `books` and `/srv/omniread-saved` to the user in the `user:` line of `docker-compose.yml`. Give
+   `sources` to user 1000, which the Suwayomi container uses.
 
 To open it from other devices, set two things:
 
